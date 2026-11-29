@@ -13,19 +13,53 @@ Several logins per provider for [Pi](https://pi.dev/), with **account pools**: y
 
 Account naming and the "each account is its own provider" approach follow [pi-multi-account](https://github.com/Sarrius/pi-multi-account) (MIT).
 
-## Install
+## The three packages
 
-```bash
-pi -e /path/to/custom-multi-account-package                           # current local checkout, one run only
-pi install /path/to/custom-multi-account-package                      # current local checkout
-pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package     # remote main, after changes are pushed
+This package is one of three that work together; each also works on its own.
+
+| Package (repository) | What it does | Needs |
+|---|---|---|
+| **custom-multi-account-package** (`multi-account-package`) — this one | Several logins per provider, account pools, automatic switch to the next account, `/switch-account`, `/usage` | — |
+| custom-pi-subagent-package (`pi-subagent-package`) | Named agents with their own persistent sessions, models, accounts and MCP servers | optional: this package (accounts for agents) |
+| custom-competition-package (`competition-package`) | Durable multi-agent competition workflow (8 agents, rounds, training, submission) | both others |
+
+## Requirements
+
+- Pi **1.6 or 1.7** (tested with 1.6.0 and 1.7.0), Node ≥ 22.19.
+- Do **not** install it together with `pi-multi-account` or `pi-account-pools`: they register their own account providers (a warning is shown at startup if one is loaded too).
+
+## Install, update, uninstall
+
+Quit Pi first, then in a terminal (PowerShell):
+
+```powershell
+# Install (follows main: updates bring the latest version)
+pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package
+
+# Update every installed package that follows main
+pi update --extensions
+
+# Optional: pin a released version instead (stays there until you install another tag)
+pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package@v0.3.1
+
+# Check what is installed
+pi list
+
+# Uninstall (logins in auth.json, names and pools in multiple-account.json are kept)
+pi remove git:github.com/NguyenTheMinhDuc2305/multi-account-package
 ```
 
-The no-load-balancing policy below is new in **0.3.1**. Older tags (including v0.3.0) still spread agents across accounts. Local changes must be pushed before GitHub installs receive them. Do not load a local and GitHub copy together.
+Then start Pi again. Installing a tag replaces an unpinned install of the same repository (and the other way round): Pi treats them as one package. After uninstalling, a session that was on `anthropic-account-2/…` needs another model: `/model`.
 
-Requires Pi 1.6 (Node ≥ 22.19). Do not install it together with `pi-multi-account` or `pi-account-pools`: they register their own account providers (a warning is shown at startup if one of them is loaded too).
+For development, load a local checkout for one run only: `pi -e C:path	ocustom-multi-account-package` (never together with an installed copy).
 
-Works with [custom-pi-subagent-package](https://github.com/NguyenTheMinhDuc2305/pi-subagent-package): its agents take accounts from the pools (see [Agents](#agents)).
+## Quick start
+
+1. **Log in a second account.** In Pi: `/login` → **Anthropic (account 2)**. Open the login link in a **private browser window**, so the browser does not reuse the account you are already signed in with. Use a different account than account 1 (the same account in two slots can make the provider revoke the older token).
+2. **Name it** (optional): `/label-account 2 Work me@company.com`.
+3. **Check**: `/switch-account list` shows both accounts; `/pool` shows the pool `anthropic` with both; `/usage` shows each account's 5-hour and weekly usage.
+4. **Use it**: `/switch-account 2` (or `/switch-account work`). The model and thinking level stay the same; only the account changes.
+5. **Nothing else to do for failover**: when the account in use hits a limit, the request moves to the next account of the pool by itself and the session stays there.
 
 ## Usage
 
@@ -206,6 +240,18 @@ Every key is optional; the `/pool` and `/label-account` commands write this file
 - `tools`: `anthropic_web_search` → its pool, model and searches per call, or `false` (off).
 - `fallbackCooldownMinutes` / `maxCooldownMinutes`: cooldown after a limit without a time from the provider, doubling up to the maximum.
 
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `/login` does not offer "Anthropic (account 2)" | The package is not loaded: `pi list`, then restart Pi. A warning at startup names a conflicting package (`pi-multi-account`, `pi-account-pools`): remove it |
+| `401 … has been revoked` on an account | The same subscription was logged into two slots, or the login expired: `/login` → that account's entry again, with the right account |
+| `/switch-account` is refused | Pi is working on a turn: wait, or press Esc first |
+| Every request fails with "quota exceeded … on every account of pool" | All accounts of the pool are cooling down: `/pool` shows until when; `/pool clear` forgets cooldowns (it cannot reset the provider's limit) |
+| A session moved to an API key and you did not want per-token billing | `/pool remove anthropic <api-key-account>` takes it out of the chat pool |
+| `pi -p "/pool"` in Git Bash says something about `C:/Program Files/Git/pool` | Git Bash rewrites arguments starting with `/`. Use PowerShell, or type `//pool` |
+| `models.json` settings (e.g. a custom `baseUrl`) are ignored for account 2 | They apply per provider id: add them for `anthropic-account-2` too |
+
 ## Limits
 
 - `/model` lists the models once per logged-in account.
@@ -214,11 +260,12 @@ Every key is optional; the `/pool` and `/label-account` commands write this file
 - The interactive menus (`/switch-account`, `/label-account` without arguments) have not been tested in an automated way (they need the TUI); the command paths with arguments are covered by `npm run e2e`.
 - `/usage` relies on the providers' own usage endpoints; if a provider changes them, the affected account shows an error instead of numbers.
 - Two Pi windows recording a cooldown at the same instant can lose one of the two writes; the next refused request records it again.
+- Known issue: after a 429 from Anthropic, the cooldown uses the fallback (5 minutes) instead of the provider's `Retry-After`; the e2e check `account 2 cooling ~2 minutes` fails for this reason. Switching itself is not affected.
 - Rotating several subscription accounts may break a provider's terms of service; check them yourself.
 
 ## Manual testing
 
-See the shared [testing guide](https://github.com/NguyenTheMinhDuc2305/pi-subagent-package/blob/main/TESTING.md) for isolated configuration, manual switching, persistent agent sessions, parallel runs, fake-upstream failover checks, and the separate live BrowserMCP compatibility diagnostic. The multi-account E2E currently has one known cooldown-duration failure (`Retry-After`); other checks pass.
+See the shared [testing guide](https://github.com/NguyenTheMinhDuc2305/pi-subagent-package/blob/main/TESTING.md) for an isolated test configuration, manual switching, agents on accounts, and failover checks with a fake upstream (no real quota spent). The e2e suite passes except the known `Retry-After` check above (tested on Pi 1.6.0 and 1.7.0).
 
 ## Development
 
