@@ -33,6 +33,14 @@ export const SEARCH_POOL = "anthropic-search";
 export const SEARCH_FAMILY = "anthropic";
 export const SEARCH_MODEL = "claude-haiku-5-5";
 export const DEFAULT_MAX_SEARCHES = 5;
+export const CODEX_SEARCH_TOOL = "codex_web_search";
+export const CODEX_SEARCH_POOL = "codex-search";
+export const CODEX_SEARCH_FAMILY = "openai-codex";
+export const CODEX_SEARCH_MODEL = "gpt-5.6-luna";
+export const searchSpecs = [
+	{ tool: SEARCH_TOOL, pool: SEARCH_POOL, family: SEARCH_FAMILY, model: SEARCH_MODEL },
+	{ tool: CODEX_SEARCH_TOOL, pool: CODEX_SEARCH_POOL, family: CODEX_SEARCH_FAMILY, model: CODEX_SEARCH_MODEL },
+] as const;
 
 export type CredentialKind = "oauth" | "api_key";
 
@@ -84,12 +92,24 @@ export interface ResolvedPools {
 	/** The search tool's wiring; undefined when off or not set up. */
 	search?: SearchTool;
 	searchOff: boolean;
+	codexSearch?: SearchTool;
+	codexSearchOff: boolean;
 	fallbackCooldownMs: number;
 	maxCooldownMs: number;
 	warnings: string[];
 }
 
 export type PoolsResult = { ok: true; value: ResolvedPools } | { ok: false; errors: string[] };
+
+/** Search tools available for this model's provider and the currently usable logins. */
+export function availableSearchTools(pools: PoolsResult, family: string | undefined, loggedIn: ReadonlySet<string>, kinds: ReadonlyMap<string, CredentialKind>): string[] {
+	if (!pools.ok || !family) return [];
+	return searchSpecs.filter((spec) => {
+		if (family !== spec.family) return false;
+		const search = spec.tool === SEARCH_TOOL ? pools.value.search : pools.value.codexSearch;
+		return !!search && search.pool.members.some((m) => loggedIn.has(m.account) && (spec.tool !== CODEX_SEARCH_TOOL || kinds.get(m.account) === "oauth"));
+	}).map((spec) => spec.tool);
+}
 
 const ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/i;
 const isRecord = (v: unknown): v is Record<string, any> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -107,7 +127,8 @@ export function autoMembers(family: string, logins: Logins, families: readonly s
 
 /** Provider of a raw pool: from its first member, or fixed for the search pool. */
 export function rawPoolFamily(name: string, pool: unknown, families: readonly string[]): string | undefined {
-	if (name === SEARCH_POOL) return SEARCH_FAMILY;
+	const spec = searchSpecs.find((s) => s.pool === name);
+	if (spec) return spec.family;
 	const first = isRecord(pool) && Array.isArray(pool.members) ? pool.members[0] : undefined;
 	return isRecord(first) && typeof first.account === "string" ? parseAccount(first.account, families)?.family : undefined;
 }
@@ -123,7 +144,7 @@ export function completePools(input: PoolsRaw, logins: Logins, families: readonl
 	for (const family of families) {
 		if (raw.pools[family]) continue;
 		const hasDefault = Object.entries(raw.pools).some(
-			([name, pool]) => name !== SEARCH_POOL && isRecord(pool) && pool.default === true && rawPoolFamily(name, pool, families) === family,
+			([name, pool]) => !searchSpecs.some((s) => s.pool === name) && isRecord(pool) && pool.default === true && rawPoolFamily(name, pool, families) === family,
 		);
 		if (hasDefault) continue;
 		const members = autoMembers(family, logins, families);
@@ -132,13 +153,14 @@ export function completePools(input: PoolsRaw, logins: Logins, families: readonl
 		automatic.push(family);
 	}
 
-	if (families.includes(SEARCH_FAMILY)) {
-		if (!raw.pools[SEARCH_POOL]) {
-			raw.pools[SEARCH_POOL] = { members: autoMembers(SEARCH_FAMILY, logins, families, "api_key") };
-			automatic.push(SEARCH_POOL);
+	for (const spec of searchSpecs) {
+		if (!families.includes(spec.family)) continue;
+		if (!raw.pools[spec.pool]) {
+			raw.pools[spec.pool] = { members: autoMembers(spec.family, logins, families, spec.tool === SEARCH_TOOL ? "api_key" : undefined).filter((m) => spec.tool !== CODEX_SEARCH_TOOL || logins.kinds.get(m.account) === "oauth") };
+			automatic.push(spec.pool);
 		}
-		if (raw.tools === undefined) raw.tools = {};
-		if (isRecord(raw.tools) && raw.tools[SEARCH_TOOL] === undefined) raw.tools[SEARCH_TOOL] = { pool: SEARCH_POOL, model: SEARCH_MODEL };
+		raw.tools ??= {};
+		if (isRecord(raw.tools) && raw.tools[spec.tool] === undefined) raw.tools[spec.tool] = { pool: spec.pool, model: spec.model };
 	}
 	return { raw, automatic };
 }
@@ -171,11 +193,12 @@ export function validatePools(raw: PoolsRaw, families: readonly string[], automa
 			errors.push(`pool "${name}": must be an object`);
 			continue;
 		}
-		const isSearch = name === SEARCH_POOL;
+		const spec = searchSpecs.find((s) => s.pool === name);
+		const isSearch = !!spec;
 		if (value.default !== undefined && typeof value.default !== "boolean") errors.push(`pool "${name}": "default" must be true or false`);
 		const isDefault = value.default === true;
 		if (isSearch && isDefault) {
-			errors.push(`pool "${SEARCH_POOL}" runs ${SEARCH_TOOL}; it cannot be a default chat pool`);
+			errors.push(`pool "${name}" runs ${spec!.tool}; it cannot be a default chat pool`);
 			continue;
 		}
 
@@ -183,7 +206,7 @@ export function validatePools(raw: PoolsRaw, families: readonly string[], automa
 			errors.push(`pool "${name}": "members" must be a non-empty list of accounts`);
 			continue;
 		}
-		let family: string | undefined = isSearch ? SEARCH_FAMILY : undefined;
+		let family: string | undefined = spec?.family;
 		const seen = new Set<string>();
 		const members: Array<PoolMember & { index: number }> = [];
 		value.members.forEach((member: unknown, index: number) => {
@@ -221,7 +244,7 @@ export function validatePools(raw: PoolsRaw, families: readonly string[], automa
 		let models: string[] = [];
 		if (value.models !== undefined) {
 			if (isDefault) errors.push(`pool "${name}": a default pool takes every model no other pool claims and cannot list "models"`);
-			else if (isSearch) errors.push(`pool "${SEARCH_POOL}" runs ${SEARCH_TOOL}; it cannot claim chat models`);
+			else if (isSearch) errors.push(`pool "${name}" runs ${spec!.tool}; it cannot claim chat models`);
 			else if (!Array.isArray(value.models) || value.models.some((m: unknown) => typeof m !== "string" || m.length === 0)) {
 				errors.push(`pool "${name}": "models" must be a list of model ids`);
 			} else models = [...new Set(value.models as string[])];
@@ -252,44 +275,45 @@ export function validatePools(raw: PoolsRaw, families: readonly string[], automa
 		});
 	}
 
-	let search: SearchTool | undefined;
-	let searchOff = false;
+	const searches = new Map<string, SearchTool>();
+	const disabled = new Set<string>();
 	if (raw.tools !== undefined && !isRecord(raw.tools)) errors.push(`"tools" must be an object`);
 	for (const [tool, value] of Object.entries(isRecord(raw.tools) ? raw.tools : {})) {
-		if (tool !== SEARCH_TOOL) {
-			errors.push(`tools: unknown tool "${tool}" (known: ${SEARCH_TOOL})`);
+		const spec = searchSpecs.find((s) => s.tool === tool);
+		if (!spec) {
+			errors.push(`tools: unknown tool "${tool}" (known: ${searchSpecs.map((s) => s.tool).join(", ")})`);
 			continue;
 		}
 		if (value === false) {
-			searchOff = true;
+			disabled.add(tool);
 			continue;
 		}
 		if (!isRecord(value) || typeof value.pool !== "string" || typeof value.model !== "string" || value.model.length === 0) {
-			errors.push(`tools.${SEARCH_TOOL}: needs "pool" and "model", or false to turn it off`);
+			errors.push(`tools.${tool}: needs "pool" and "model", or false to turn it off`);
 			continue;
 		}
 		const pool = pools.get(value.pool);
 		if (!pool) {
-			errors.push(`tools.${SEARCH_TOOL}: unknown pool "${value.pool}"`);
+			errors.push(`tools.${tool}: unknown pool "${value.pool}"`);
 			continue;
 		}
-		if (pool.family !== SEARCH_FAMILY) {
-			errors.push(`tools.${SEARCH_TOOL}: pool "${pool.name}" holds ${pool.family} accounts, the tool needs ${SEARCH_FAMILY} accounts`);
+		if (pool.family !== spec.family) {
+			errors.push(`tools.${tool}: pool "${pool.name}" holds ${pool.family} accounts, the tool needs ${spec.family} accounts`);
 			continue;
 		}
 		let maxSearches = DEFAULT_MAX_SEARCHES;
 		if (value.maxSearches !== undefined) {
 			if (typeof value.maxSearches !== "number" || !Number.isInteger(value.maxSearches) || value.maxSearches < 1 || value.maxSearches > 20) {
-				errors.push(`tools.${SEARCH_TOOL}: maxSearches must be a whole number from 1 to 20`);
+				errors.push(`tools.${tool}: maxSearches must be a whole number from 1 to 20`);
 				continue;
 			}
 			maxSearches = value.maxSearches;
 		}
-		search = { pool, model: value.model, maxSearches };
+		searches.set(tool, { pool, model: value.model, maxSearches });
 	}
 
 	for (const pool of pools.values()) {
-		if (!pool.isDefault && !pool.isSearch && pool.models.length === 0 && pool !== search?.pool) {
+		if (!pool.isDefault && !pool.isSearch && pool.models.length === 0 && ![...searches.values()].some((search) => search.pool === pool)) {
 			warnings.push(`pool "${pool.name}" is unused: it claims no models (/pool models ${pool.name} m1,m2)`);
 		}
 	}
@@ -299,8 +323,10 @@ export function validatePools(raw: PoolsRaw, families: readonly string[], automa
 		ok: true,
 		value: {
 			pools,
-			...(search ? { search } : {}),
-			searchOff,
+			...(searches.has(SEARCH_TOOL) ? { search: searches.get(SEARCH_TOOL)! } : {}),
+			searchOff: disabled.has(SEARCH_TOOL),
+			...(searches.has(CODEX_SEARCH_TOOL) ? { codexSearch: searches.get(CODEX_SEARCH_TOOL)! } : {}),
+			codexSearchOff: disabled.has(CODEX_SEARCH_TOOL),
 			fallbackCooldownMs: fallbackMin * 60_000,
 			maxCooldownMs: Math.max(maxMin, fallbackMin) * 60_000,
 			warnings,

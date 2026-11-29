@@ -1,7 +1,7 @@
 {
   "name": "custom-multi-account-package",
-  "version": "0.3.1",
-  "description": "Several logins per provider for Pi, account pools that move to the next account when one runs out, /switch-account, /usage, /label-account, and anthropic_web_search on API keys",
+  "version": "0.3.2",
+  "description": "Several logins per provider for Pi, account pools that move to the next account when one runs out, /switch-account, /usage, /label-account, and provider-specific Anthropic/Codex web search",
   "type": "module",
   "license": "MIT",
   "keywords": [

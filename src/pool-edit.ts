@@ -6,7 +6,7 @@
  * An automatic pool (one that follows the logins) is written to the file when it is first edited;
  * from then on it keeps exactly the accounts you give it.
  */
-import { type CredentialKind, type PoolMember, type PoolsRaw, rawPoolFamily, SEARCH_FAMILY, SEARCH_MODEL, SEARCH_POOL, SEARCH_TOOL, validatePools } from "./pools.ts";
+import { type CredentialKind, type PoolMember, type PoolsRaw, rawPoolFamily, SEARCH_POOL, SEARCH_TOOL, CODEX_SEARCH_TOOL, searchSpecs, validatePools } from "./pools.ts";
 import { parseAccount } from "./slots.ts";
 
 export class EditError extends Error {
@@ -41,7 +41,7 @@ export const EDIT_USAGE: Record<string, string> = {
 	models: "models <pool> <m1,m2,… | +m1,-m2,… | none>",
 	default: "default <pool> on|off",
 	delete: "delete <pool>",
-	tool: `tool ${SEARCH_TOOL} off|on   |   tool ${SEARCH_TOOL} <pool> <model> [maxSearches]`,
+	tool: `tool <${searchSpecs.map((s) => s.tool).join("|")}> off|on   |   tool <tool> <pool> <model> [maxSearches]`,
 };
 export const EDIT_COMMANDS = Object.keys(EDIT_USAGE);
 
@@ -62,7 +62,7 @@ export function describePool(raw: PoolsRaw, name: string, env: EditEnv): string 
 		.sort((a, b) => a.priority - b.priority)
 		.map((m) => `${m.priority}. ${m.account}${kindNote(m.account, env)}`)
 		.join(", ");
-	const scope = name === SEARCH_POOL ? SEARCH_TOOL : pool.default ? "default" : pool.models?.length ? `models: ${pool.models.join(", ")}` : "no models yet";
+	const scope = searchSpecs.find((s) => s.pool === name)?.tool ?? (pool.default ? "default" : pool.models?.length ? `models: ${pool.models.join(", ")}` : "no models yet");
 	return `pool "${name}" [${scope}]: ${members || "(empty)"}`;
 }
 
@@ -102,11 +102,13 @@ export function applyPoolEdit(input: PoolsRaw, argv: string[], env: EditEnv): Ed
 	};
 
 	const requireSearchKey = (pool: string, id: string) => {
-		if (pool !== SEARCH_POOL) return;
-		if (env.kinds.get(id) === "oauth") {
+		const spec = searchSpecs.find((s) => s.pool === pool);
+		if (!spec) return;
+		if (spec.tool === SEARCH_TOOL && env.kinds.get(id) === "oauth") {
 			throw new EditError(`${id} is a subscription login; ${SEARCH_POOL} only takes API keys (${SEARCH_TOOL} never uses subscription logins)`);
 		}
-		if (!env.loggedIn.has(id)) throw new EditError(`${id} is not logged in; log it in with an API key first (/login)`);
+		if (spec.tool === CODEX_SEARCH_TOOL && env.kinds.get(id) !== "oauth") throw new EditError(`${id} is not a ChatGPT OAuth login; ${pool} only takes OAuth accounts`);
+		if (!env.loggedIn.has(id)) throw new EditError(`${id} is not logged in; log it in first (/login)`);
 	};
 
 	const checkModels = (family: string | undefined, models: string[]) => {
@@ -133,7 +135,7 @@ export function applyPoolEdit(input: PoolsRaw, argv: string[], env: EditEnv): Ed
 			const [name, ...accounts] = words;
 			if (!name || accounts.length === 0) throw usage(cmd);
 			if (raw.pools[name] || env.autoPools[name]) throw new EditError(`pool "${name}" already exists`);
-			if (name === SEARCH_POOL) throw new EditError(`"${SEARCH_POOL}" is the pool of ${SEARCH_TOOL}; edit it with /pool add|remove`);
+			if (searchSpecs.some((s) => s.pool === name)) throw new EditError(`"${name}" is a search pool; edit it with /pool add|remove`);
 			if (!isDefault && models.length === 0) throw new EditError(`say which models the pool serves (--models m1,m2), or make it the default pool (--default)`);
 			if (isDefault && models.length > 0) throw new EditError("a default pool takes every model no other pool claims; use either --default or --models");
 			const family = parseAccount(accounts[0]!, env.families)?.family;
@@ -168,7 +170,7 @@ export function applyPoolEdit(input: PoolsRaw, argv: string[], env: EditEnv): Ed
 			if (!account) throw usage(cmd);
 			const index = pool.members.findIndex((m: any) => m.account === account);
 			if (index < 0) throw new EditError(`${account} is not in pool "${name}"`);
-			if (pool.members.length === 1 && name !== SEARCH_POOL) {
+			if (pool.members.length === 1 && !searchSpecs.some((s) => s.pool === name)) {
 				throw new EditError(`${account} is the last account of "${name}"; delete the pool instead: /pool delete ${name}`);
 			}
 			pool.members.splice(index, 1);
@@ -231,27 +233,28 @@ export function applyPoolEdit(input: PoolsRaw, argv: string[], env: EditEnv): Ed
 			if (!raw.pools[name]) {
 				if (env.autoPools[name]) {
 					throw new EditError(
-						name === SEARCH_POOL
-							? `"${SEARCH_POOL}" follows your API-key logins and cannot be deleted; turn the tool off instead: /pool tool ${SEARCH_TOOL} off`
+						searchSpecs.some((s) => s.pool === name)
+							? `"${name}" follows your logins and cannot be deleted; turn the tool off instead: /pool tool ${searchSpecs.find((s) => s.pool === name)!.tool} off`
 							: `pool "${name}" already follows your logins (nothing to delete); remove accounts with /pool remove ${name} <account>`,
 					);
 				}
 				poolOf(name, cmd); // throws "no pool"
 			}
-			const tool = (raw.tools as Record<string, any> | undefined)?.[SEARCH_TOOL];
-			if (tool && typeof tool === "object" && tool.pool === name) {
-				throw new EditError(`pool "${name}" runs ${SEARCH_TOOL}; first: /pool tool ${SEARCH_TOOL} on (back to "${SEARCH_POOL}") or off`);
+			for (const spec of searchSpecs) {
+				const tool = (raw.tools as Record<string, any> | undefined)?.[spec.tool];
+				if (tool && typeof tool === "object" && tool.pool === name) throw new EditError(`pool "${name}" runs ${spec.tool}; first: /pool tool ${spec.tool} on (back to "${spec.pool}") or off`);
 			}
 			delete raw.pools[name];
 			message =
-				name === SEARCH_POOL || env.families.includes(name)
+				searchSpecs.some((s) => s.pool === name) || env.families.includes(name)
 					? `pool "${name}" removed from the file: it follows your logins again`
 					: `deleted pool "${name}"`;
 			break;
 		}
 		case "tool": {
 			const [tool, poolName, model, max] = rest;
-			if (tool !== SEARCH_TOOL) throw new EditError(`the only tool is ${SEARCH_TOOL}`);
+			const spec = searchSpecs.find((s) => s.tool === tool);
+			if (!spec) throw new EditError(`known tools: ${searchSpecs.map((s) => s.tool).join(", ")}`);
 			raw.tools = typeof raw.tools === "object" && raw.tools !== null && !Array.isArray(raw.tools) ? raw.tools : {};
 			if (poolName === "off") {
 				raw.tools[tool] = false;
@@ -260,18 +263,18 @@ export function applyPoolEdit(input: PoolsRaw, argv: string[], env: EditEnv): Ed
 			}
 			if (poolName === "on") {
 				delete raw.tools[tool];
-				message = `${tool} on: pool "${SEARCH_POOL}" (your Anthropic API keys), model ${SEARCH_MODEL}`;
+				message = `${tool} on: pool "${spec.pool}", model ${spec.model}`;
 				break;
 			}
 			if (!poolName || !model) throw usage(cmd);
 			if (!raw.pools[poolName] && !env.autoPools[poolName]) throw new EditError(`no pool "${poolName}"`);
 			const poolFamily = raw.pools[poolName] ? familyOf(poolName) : rawPoolFamily(poolName, env.autoPools[poolName], env.families);
-			if (poolFamily !== SEARCH_FAMILY) throw new EditError(`${tool} needs a pool of ${SEARCH_FAMILY} accounts`);
-			checkModels(SEARCH_FAMILY, [model]);
+			if (poolFamily !== spec.family) throw new EditError(`${tool} needs a pool of ${spec.family} accounts`);
+			checkModels(spec.family, [model]);
 			const maxSearches = max === undefined ? undefined : Number(max);
 			if (maxSearches !== undefined && !Number.isFinite(maxSearches)) throw usage(cmd);
 			raw.tools[tool] = { pool: poolName, model, ...(maxSearches !== undefined ? { maxSearches } : {}) };
-			message = `${tool} \u2192 pool "${poolName}", model ${model}${maxSearches ? `, at most ${maxSearches} searches per call` : ""} (API-key accounts only)`;
+			message = `${tool} \u2192 pool "${poolName}", model ${model}${maxSearches ? `, at most ${maxSearches} searches per call` : ""} (${tool === SEARCH_TOOL ? "API-key" : "OAuth"} accounts only)`;
 			break;
 		}
 		default:

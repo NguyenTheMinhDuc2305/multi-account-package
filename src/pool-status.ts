@@ -1,7 +1,7 @@
 /** Text of `/pool` (status). Pure formatting. */
 import type { CooldownEntry } from "./cooldown.ts";
 import { type LeaseHolder } from "./leases.ts";
-import { type CredentialKind, type PoolsResult, type ResolvedPool, SEARCH_TOOL } from "./pools.ts";
+import { type CredentialKind, type PoolsResult, type ResolvedPool, SEARCH_TOOL, CODEX_SEARCH_TOOL, searchSpecs } from "./pools.ts";
 import { formatDuration } from "./router.ts";
 
 export interface StatusInput {
@@ -29,9 +29,12 @@ function who(holder: LeaseHolder, input: StatusInput): string {
 }
 
 function scope(pool: ResolvedPool, input: StatusInput, result: Extract<PoolsResult, { ok: true }>): string {
-	const search = result.value.search;
+	const spec = searchSpecs.find((s) => s.pool === pool.name);
+	const configured = searchSpecs.find((s) => (s.tool === SEARCH_TOOL ? result.value.search : result.value.codexSearch)?.pool === pool);
+	const selected = configured ?? spec;
+	const search = selected?.tool === SEARCH_TOOL ? result.value.search : result.value.codexSearch;
 	if (pool.isSearch || search?.pool === pool) {
-		const tool = search?.pool === pool ? `${SEARCH_TOOL} (${search.model}, \u2264${search.maxSearches} searches)` : `${SEARCH_TOOL} (off)`;
+		const tool = search?.pool === pool ? `${selected!.tool} (${search.model}${selected!.tool === SEARCH_TOOL ? `, \u2264${search.maxSearches} searches` : ""})` : `${selected!.tool} (off)`;
 		return pool.isSearch ? tool : `${tool} · ${pool.isDefault ? "default" : `models: ${pool.models.join(", ") || "none"}`}`;
 	}
 	if (pool.isDefault) return `default: ${input.providerName(pool.family)} models no other pool claims`;
@@ -48,14 +51,14 @@ export function formatPoolStatus(input: StatusInput): string {
 	for (const pool of result.value.pools.values()) {
 		lines.push("", `${pool.name} \u00b7 ${scope(pool, input, result)}${pool.automatic ? " \u00b7 automatic" : ""}`);
 		if (pool.members.length === 0) {
-			lines.push(pool.isSearch ? "  (empty: log in an Anthropic API key in a free /login slot; it joins by itself)" : `  (empty: /pool add ${pool.name} <account>)`);
+			lines.push(pool.isSearch ? `  (empty: log in a ${pool.family === "anthropic" ? "Anthropic API key" : "ChatGPT OAuth account"} with /login; it joins by itself)` : `  (empty: /pool add ${pool.name} <account>)`);
 		}
 		const width = Math.max(...pool.members.map((m) => input.describe(m.account).length), 0);
 		for (const m of pool.members) {
 			const facts: string[] = [];
 			if (!input.loggedIn.has(m.account)) facts.push("NOT logged in");
 			else facts.push(input.kinds.get(m.account) === "api_key" ? "API key (billed per token)" : "subscription");
-			const model = pool.isSearch ? result.value.search?.model : undefined;
+			const model = pool.isSearch ? (pool.family === "anthropic" ? result.value.search : result.value.codexSearch)?.model : undefined;
 			const cooling = input.cooldowns
 				.filter((c) => c.account === m.account && (c.model === "*" || pool.models.length === 0 || pool.models.includes(c.model) || c.model === model))
 				.sort((a, b) => b.until - a.until)[0];
@@ -66,6 +69,7 @@ export function formatPoolStatus(input: StatusInput): string {
 		}
 	}
 	if (result.value.searchOff) lines.push("", `${SEARCH_TOOL}: off (/pool tool ${SEARCH_TOOL} on)`);
+	if (result.value.codexSearchOff) lines.push("", `${CODEX_SEARCH_TOOL}: off (/pool tool ${CODEX_SEARCH_TOOL} on)`);
 	if (result.value.warnings.length > 0) lines.push("", "Notes:", ...result.value.warnings.map((w) => `  - ${w}`));
 	lines.push(
 		"",

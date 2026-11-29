@@ -21,6 +21,8 @@ export interface SearchToolRuntime {
 	/** Accounts to try for the pool, in order (priority, cooling ones last). */
 	order(poolName: string, model: string): string[];
 	fetch?: FetchFn;
+	/** OAuth check before resolving credentials for Codex searches. */
+	isOAuth?(account: string): boolean;
 }
 
 export interface SearchDetails {
@@ -31,7 +33,7 @@ export interface SearchDetails {
 	attempts: ToolAttemptLog[];
 }
 
-async function resolveAccount(ctx: ExtensionToolContext, account: string, model: string): Promise<AccountCredentials | undefined> {
+export async function resolveAccount(ctx: ExtensionToolContext, account: string, model: string): Promise<AccountCredentials | undefined> {
 	const provider = ctx.modelRegistry.getProvider(account);
 	if (!provider) throw new Error(`provider "${account}" is not registered`);
 	const resolved = await ctx.modelRegistry.getProviderAuth(account);

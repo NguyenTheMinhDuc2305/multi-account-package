@@ -34,9 +34,10 @@ import { emptyLeases, HEARTBEAT_MS, LeaseBook, type LeaseState } from "../src/le
 import { type AccountState, chooseAccount, failoverOrder, stepAccount } from "../src/pick.ts";
 import { applyPoolEdit, EDIT_COMMANDS, EDIT_USAGE, EditError, type EditEnv } from "../src/pool-edit.ts";
 import { formatPoolStatus } from "../src/pool-status.ts";
-import { completePools, type CredentialKind, type Logins, type PoolsResult, resolvePools, routeOf, SEARCH_FAMILY, SEARCH_TOOL } from "../src/pools.ts";
+import { completePools, type CredentialKind, type Logins, type PoolsResult, resolvePools, routeOf, SEARCH_FAMILY, SEARCH_TOOL, CODEX_SEARCH_TOOL, searchSpecs, availableSearchTools } from "../src/pools.ts";
 import { type Attempt, type Failure, routeRequest } from "../src/router.ts";
 import { createSearchTool } from "../src/search/tool.ts";
+import { createCodexSearchTool } from "../src/search/codex-tool.ts";
 import { accountsOf, familyOf, nextFreeAccount, parseAccount } from "../src/slots.ts";
 import { cooldownStore, JsonFileStore } from "../src/state-file.ts";
 import { type AccountInfo, accountInfos, describeAccount, noteText, resolveTarget } from "../src/switch.ts";
@@ -53,6 +54,7 @@ export const EVENTS = {
 	acquire: "multiple-account:acquire",
 	release: "multiple-account:release",
 	poolOf: "multiple-account:pool-of",
+	searchTools: "multiple-account:search-tools",
 	switched: "multiple-account:switched",
 } as const;
 
@@ -98,7 +100,7 @@ export default function multipleAccount(pi: ExtensionAPI) {
 	let registered = new Map<string, string>();
 	let loggedIn = new Set<string>();
 	let kinds = new Map<string, CredentialKind>();
-	let pools: PoolsResult = { ok: true, value: { pools: new Map(), searchOff: false, fallbackCooldownMs: 5 * 60_000, maxCooldownMs: 60 * 60_000, warnings: [] } };
+	let pools: PoolsResult = { ok: true, value: { pools: new Map(), searchOff: false, codexSearchOff: false, fallbackCooldownMs: 5 * 60_000, maxCooldownMs: 60 * 60_000, warnings: [] } };
 	let notify: ((message: string, level?: Level) => void) | undefined;
 	let poll: ReturnType<typeof setInterval> | undefined;
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -368,16 +370,15 @@ export default function multipleAccount(pi: ExtensionAPI) {
 	 * it is reopened, so a decision made once would stick); turn it off for good with
 	 * /pool tool anthropic_web_search off.
 	 */
-	const searchWanted = () => {
-		const search = pools.ok ? pools.value.search : undefined;
-		return families.includes(SEARCH_FAMILY) && !!search && search.pool.members.some((m) => loggedIn.has(m.account));
-	};
-	pi.on("before_agent_start", (event) => {
-		if (!families.includes(SEARCH_FAMILY)) return;
+	pi.on("before_agent_start", (event, ctx) => {
 		const selected = event.systemPromptOptions.selectedTools;
-		const has = selected.includes(SEARCH_TOOL);
-		if (searchWanted() && !has) selected.push(SEARCH_TOOL);
-		if (!searchWanted() && has) selected.splice(selected.indexOf(SEARCH_TOOL), 1);
+		const available = availableSearchTools(pools, ctx.model ? familyOf(ctx.model.provider, families) : undefined, loggedIn, kinds);
+		for (const spec of searchSpecs) {
+			const wanted = available.includes(spec.tool);
+			const index = selected.indexOf(spec.tool);
+			if (wanted && index < 0) selected.push(spec.tool);
+			if (!wanted && index >= 0) selected.splice(index, 1);
+		}
 	});
 
 	pi.on("session_start", (_event, ctx) => {
@@ -500,21 +501,32 @@ export default function multipleAccount(pi: ExtensionAPI) {
 		if (typeof req?.reply === "function") req.reply(poolOf(req.model));
 	});
 
-	// ---- the search tool -------------------------------------------------------------------------
+	// ---- search tools shared with the in-process subagent sessions -------------------------------
 
-	if (families.includes(SEARCH_FAMILY)) {
-		pi.registerTool(
-			createSearchTool({
-				pools: () => (pools.ok ? { pools: pools.value } : { reason: `the pools in ${settingsPath} are not valid: ${pools.errors.join("; ")}` }),
-				cooldowns,
-				order: (poolName, model) => {
-					const pool = pools.ok ? pools.value.pools.get(poolName) : undefined;
-					const first = pool?.members[0]?.account;
-					return pool && first ? failoverOrder(pool.members, first, accountState(model)) : [];
-				},
-			}),
-		);
-	}
+	const searchRuntime = {
+		pools: () => (pools.ok ? { pools: pools.value } : { reason: `the pools in ${settingsPath} are not valid: ${pools.errors.join("; ")}` }),
+		cooldowns,
+		isOAuth: (account: string) => kinds.get(account) === "oauth",
+		order: (poolName: string, model: string) => {
+			const pool = pools.ok ? pools.value.pools.get(poolName) : undefined;
+			const first = pool?.members[0]?.account;
+			return pool && first ? failoverOrder(pool.members, first, accountState(model)) : [];
+		},
+	};
+	const searchTools = new Map<string, import("@earendil-works/pi-coding-agent").ToolDefinition<any, any>>(searchSpecs.filter((spec) => families.includes(spec.family)).map((spec) => [
+		spec.tool,
+		(spec.tool === SEARCH_TOOL ? createSearchTool : createCodexSearchTool)(searchRuntime),
+	] as const));
+	for (const tool of searchTools.values()) pi.registerTool(tool);
+	pi.events.on(EVENTS.searchTools, (data) => {
+		const req = data as { provider?: unknown; reply?: (tools: import("@earendil-works/pi-coding-agent").ToolDefinition<any, any>[]) => void };
+		if (typeof req?.reply !== "function") return;
+		const family = typeof req.provider === "string" ? familyOf(req.provider, families) : undefined;
+		req.reply(availableSearchTools(pools, family, loggedIn, kinds).flatMap((name) => {
+			const tool = searchTools.get(name);
+			return tool ? [tool] : [];
+		}));
+	});
 
 	// ---- shared helpers ------------------------------------------------------------------------
 
@@ -822,7 +834,7 @@ export default function multipleAccount(pi: ExtensionAPI) {
 		else if (sub === "add") candidates = at === 1 ? poolNames : at === 2 ? accountsFor(poolFamily(a1)).filter((id) => !members(a1).includes(id)) : [];
 		else if (sub === "remove" || sub === "priority") candidates = at === 1 ? poolNames : at === 2 ? members(a1) : [];
 		else if (sub === "new" && at >= 2) candidates = [...accountsFor(undefined), "--models", "--default"];
-		else if (sub === "tool") candidates = at === 1 ? [SEARCH_TOOL] : at === 2 ? ["on", "off", ...poolNames] : at === 3 ? modelIds(SEARCH_FAMILY) : [];
+		else if (sub === "tool") candidates = at === 1 ? searchSpecs.map((s) => s.tool) : at === 2 ? ["on", "off", ...poolNames] : at === 3 ? modelIds(searchSpecs.find((s) => s.tool === a1)?.family ?? SEARCH_FAMILY) : [];
 		else if (sub === "clear" && at === 1) candidates = accountsFor(undefined);
 		const items = [...new Set(candidates)].filter((c) => c.startsWith(typing)).map((c) => ({ value: base + c, label: c }));
 		return items.length > 0 ? items.slice(0, 60) : null;

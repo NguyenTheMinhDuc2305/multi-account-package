@@ -1,6 +1,6 @@
 # custom-multi-account-package
 
-Several logins per provider for [Pi](https://pi.dev/), with **account pools**: you choose the account, and when it runs out (limit, billing, expired login) the request goes to the next account of the pool by itself and the session stays there. Also **`/switch-account`** to change account yourself, **`/usage`** for the plan usage of every account, **`/label-account`** to note who each account is, and the **`anthropic_web_search`** tool on your Anthropic API keys.
+Several logins per provider for [Pi](https://pi.dev/), with **account pools**: you choose the account, and when it runs out (limit, billing, expired login) the request goes to the next account of the pool by itself and the session stays there. Also **`/switch-account`** to change account yourself, **`/usage`** for the plan usage of every account, **`/label-account`** to note who each account is, and provider-specific **`anthropic_web_search`** (Anthropic API keys) and **`codex_web_search`** (ChatGPT OAuth).
 
 ```text
 /login → "Anthropic (account 2)"        log in a second Claude account (it joins the pool)
@@ -40,7 +40,7 @@ pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package
 pi update --extensions
 
 # Optional: pin a released version instead (stays there until you install another tag)
-pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package@v0.3.1
+pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package@v0.3.2
 
 # Check what is installed
 pi list
@@ -83,6 +83,7 @@ Every model belongs to one pool of accounts. Without any setup:
 | `anthropic` | every Anthropic login: subscriptions first (by account number), then API keys | every Anthropic model |
 | `openai-codex` | every Codex login | every Codex model |
 | `anthropic-search` | the Anthropic **API keys** only | the `anthropic_web_search` tool |
+| `codex-search` | the Codex **ChatGPT OAuth** logins only | the `codex_web_search` tool |
 
 These pools are **automatic**: a new login joins them. Once you edit a pool it is written to `multiple-account.json` and keeps exactly the accounts you give it.
 
@@ -98,7 +99,8 @@ Chat with an API key is billed per token; that is why API keys come last in the 
 | `/pool models <pool> m1,m2` / `+m3,-m1` / `none` | Change the models of such a pool |
 | `/pool default <pool> on\|off` | Make a pool the default of its provider (takes every model no other pool claims) |
 | `/pool delete <pool>` | Delete a pool; a provider's own pool goes back to following the logins |
-| `/pool tool anthropic_web_search off\|on` | Turn the search tool off / back on |
+| `/pool tool anthropic_web_search off\|on` | Turn Anthropic search off / back on |
+| `/pool tool codex_web_search off\|on` | Turn Codex search off / back on |
 | `/pool clear [account]` | Forget cooldowns |
 | `/pool help` | All of the above |
 
@@ -154,6 +156,12 @@ Several agents may therefore share one account. This avoids account changes just
 **Unresolved design — load balancing (logic not yet settled / chưa rõ logic):** how to balance account utilization against per-session cache reuse is not decided. Automatic spreading/free-account/least-used selection has been removed. Do not assume parallel agents get different accounts. Reintroducing balancing requires an explicit policy and tests; it is not part of the current behavior.
 
 Other extensions can do the same through `pi.events` (`multiple-account:acquire`, `…:release`, `…:pool-of`, `…:switched`; see `extensions/index.ts`).
+
+### Web search
+
+The model sees only its own provider's search tool: Claude models get `anthropic_web_search` (Anthropic API keys); Codex models get `codex_web_search` (ChatGPT OAuth). Neither tool is offered without a logged-in account in its enabled pool. Search calls may incur provider usage.
+
+`codex_web_search` uses the Codex Responses web-search endpoint with a ChatGPT OAuth login from the automatic `codex-search` pool. It returns an answer and cited sources, and tries the next pool account on a limit or expired login. API keys are never used for Codex search. Configure with `/pool tool codex_web_search off|on` or `/pool tool codex_web_search <pool> <model> [maxSearches]`; the default model is `gpt-5.6-luna`. The Codex endpoint does not enforce `maxSearches` (this field is accepted for consistent pool configuration).
 
 ### anthropic_web_search
 
@@ -226,7 +234,7 @@ From a shell: `pi -p "/usage"`.
     "anthropic": { "default": true, "members": [{ "account": "anthropic-account-2", "priority": 1 }, { "account": "anthropic", "priority": 2 }] },
     "fable":     { "models": ["claude-fable-5-2"], "members": [{ "account": "anthropic-account-3", "priority": 1 }] }
   },
-  "tools": { "anthropic_web_search": { "pool": "anthropic-search", "model": "claude-haiku-5-5", "maxSearches": 5 } },
+  "tools": { "anthropic_web_search": { "pool": "anthropic-search", "model": "claude-haiku-5-5", "maxSearches": 5 }, "codex_web_search": { "pool": "codex-search", "model": "gpt-5.6-luna" } },
   "fallbackCooldownMinutes": 5,
   "maxCooldownMinutes": 60
 }
@@ -237,7 +245,7 @@ Every key is optional; the `/pool` and `/label-account` commands write this file
 - `accounts`: name and email of each account. (The 0.1 `"labels"` entries are still read, as names.)
 - `families`: built-in providers that get extra accounts (default: `anthropic`, `openai-codex`).
 - `pools`: pools you have edited. A pool not listed follows the logins. `default: true` takes every model of its provider that no other pool lists in `models`.
-- `tools`: `anthropic_web_search` → its pool, model and searches per call, or `false` (off).
+- `tools`: `anthropic_web_search` and `codex_web_search` → each tool's pool and model, or `false` (off). Anthropic supports `maxSearches`; Codex accepts the setting but its endpoint does not enforce it.
 - `fallbackCooldownMinutes` / `maxCooldownMinutes`: cooldown after a limit without a time from the provider, doubling up to the maximum.
 
 ## Troubleshooting
@@ -289,7 +297,7 @@ src/classify.ts       which errors move to the next account                     
 src/cooldown.ts       cooldowns                                                         (pure; store injected)
 src/leases.ts         who uses which account                                            (pure; store injected)
 src/state-file.ts     shared JSON state files
-src/search/           anthropic_web_search
+src/search/           anthropic_web_search and codex_web_search
 src/switch.ts         which account an argument means, names/emails                    (pure)
 src/label.ts          /label-account arguments                                          (pure)
 src/usage.ts          usage endpoints, parsing, /usage output                           (pure; fetch injected)
