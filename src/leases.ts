@@ -9,7 +9,8 @@
  * than LEASE_STALE_MS (a crashed or killed Pi).
  *
  * `last` remembers, per owner (e.g. an agent), the account it used last, so its next run can stay
- * on it even when shared (to improve prompt-cache reuse).
+ * on it even when shared (to improve prompt-cache reuse). `forget` drops that memory for the owners
+ * on given accounts (/pool reset), so their next run starts by pool priority again.
  */
 
 export const LEASE_STALE_MS = 3 * 60_000;
@@ -23,6 +24,8 @@ export interface Lease {
 	label: string;
 	pid: number;
 	heartbeat: number;
+	/** Set by /pool reset while the agent runs: when its run ends, its account is not remembered. */
+	forget?: boolean;
 }
 
 export interface LeaseState {
@@ -95,7 +98,9 @@ export class LeaseBook {
 			if (this.#now() - current.heartbeat < HEARTBEAT_MS) return;
 		}
 		this.#mutate((state) => {
-			state.leases[key] = { ...lease, heartbeat: this.#now() };
+			// A pending "forget" stays while the lease keeps its account (a move to another account is a new choice).
+			const before = state.leases[key];
+			state.leases[key] = { ...lease, heartbeat: this.#now(), ...(before?.forget && before.account === lease.account ? { forget: true } : {}) };
 		});
 	}
 
@@ -105,7 +110,10 @@ export class LeaseBook {
 		if (!this.#state.leases[key] && !owner) return;
 		this.#mutate((state) => {
 			const lease = state.leases[key];
-			if (lease && owner) state.last[owner] = { account: lease.account, at: this.#now() };
+			if (lease && owner) {
+				if (lease.forget) delete state.last[owner];
+				else state.last[owner] = { account: lease.account, at: this.#now() };
+			}
 			delete state.leases[key];
 		});
 	}
@@ -139,6 +147,33 @@ export class LeaseBook {
 	/** How many live leases use `account`, not counting `exceptKey`. */
 	users(account: string, exceptKey?: string): number {
 		return this.holders().filter((h) => h.lease.account === account && h.key !== exceptKey).length;
+	}
+
+	/**
+	 * Make everything that last used one of `accounts` start by pool priority again: the remembered
+	 * account of such owners is dropped, and agents running on one of them right now are marked, so
+	 * that account is not remembered when their run ends. Returns the owners and the running agents.
+	 */
+	forget(accounts: readonly string[]): { owners: string[]; running: LeaseHolder[] } {
+		const set = new Set(accounts);
+		const owners: string[] = [];
+		const running: LeaseHolder[] = [];
+		const now = this.#now();
+		this.#mutate((state) => {
+			owners.length = 0;
+			running.length = 0;
+			for (const [owner, last] of Object.entries(state.last)) {
+				if (!set.has(last.account)) continue;
+				delete state.last[owner];
+				owners.push(owner);
+			}
+			for (const [key, lease] of Object.entries(state.leases)) {
+				if (lease.kind !== "agent" || !set.has(lease.account) || this.#stale(lease, now)) continue;
+				lease.forget = true;
+				running.push({ key, lease: { ...lease } });
+			}
+		});
+		return { owners, running };
 	}
 
 	/** The account `owner` used last, if remembered. */

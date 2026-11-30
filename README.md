@@ -40,7 +40,7 @@ pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package
 pi update --extensions
 
 # Optional: pin a released version instead (stays there until you install another tag)
-pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package@v0.3.2
+pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package@v0.3.3
 
 # Check what is installed
 pi list
@@ -102,6 +102,7 @@ Chat with an API key is billed per token; that is why API keys come last in the 
 | `/pool tool anthropic_web_search off\|on` | Turn Anthropic search off / back on |
 | `/pool tool codex_web_search off\|on` | Turn Codex search off / back on |
 | `/pool clear [account]` | Forget cooldowns |
+| `/pool reset <pool>` | Back to the pool's first account, after it is usable again (see [below](#back-to-the-first-account-pool-reset)) |
 | `/pool help` | All of the above |
 
 Rules: a model belongs to one pool; an account can be in several pools (with a priority in each); a pool holds the accounts of one provider. Every edit is checked before it is saved. Tab completes pools, accounts and model ids. From a shell (PowerShell): `pi -p "/pool add anthropic anthropic-account-3 1"`.
@@ -124,6 +125,30 @@ then:
 2. The **same request** is sent again on the next account of the model's pool (by priority, wrapping around, accounts cooling down skipped). You see no error, only a message:
    `anthropic-account-2 (Work) → anthropic-account-3 (rate_limit (429)). This session now uses anthropic-account-3.`
 3. The session **stays** on the new account, as if you had typed `/switch-account next`: it does not go back when the old account recovers. `/switch-account list` shows ● on the new account, and a resumed session continues there.
+
+#### Back to the first account: `/pool reset`
+
+Nothing goes back by itself: after A → B, this session and every agent that moved stay on B, also when A works again (you topped it up, its limit is over). To use A first again:
+
+```text
+/pool reset fable
+```
+
+```text
+multiple-account: pool "fable" reset: anthropic-account-3 (educa-console) is used first again
+  cooldowns cleared: 1
+  back to it on their next run: researcher (Telco-d083823891)
+  agent solver is running on anthropic-account-4 now: it finishes this run there, then starts from anthropic-account-3
+multiple-account: switched anthropic-account-4 → anthropic-account-3 (educa-console) · claude-fable-5-2 · thinking high
+```
+
+It does three things for that pool:
+
+1. Forgets the cooldowns of its accounts (like `/pool clear` for each).
+2. Makes its **agents** start from the first logged-in account by priority on their next run: the account each agent remembered is dropped. An agent running right now finishes its run where it is, then starts from the first account too. This works for agents of every Pi window (the memory is shared).
+3. Switches **this session** to the first account if its model belongs to the pool (like `/switch-account`; refused while a turn is running: run it again afterwards). Main sessions of other Pi windows are listed, not changed: run the command there too.
+
+"First" is the lowest priority number among the logged-in accounts; change the order with `/pool priority`. If the first account is in fact still refused, the next request simply moves on again, as before.
 
 If every account of the pool is refused, one error lists each account and when it can be used again. Cooldowns are shared by every Pi window and agent on the machine, so an account that ran out in one place is skipped everywhere.
 
@@ -255,6 +280,7 @@ Every key is optional; the `/pool` and `/label-account` commands write this file
 | `/login` does not offer "Anthropic (account 2)" | The package is not loaded: `pi list`, then restart Pi. A warning at startup names a conflicting package (`pi-multi-account`, `pi-account-pools`): remove it |
 | `401 … has been revoked` on an account | The same subscription was logged into two slots, or the login expired: `/login` → that account's entry again, with the right account |
 | `/switch-account` is refused | Pi is working on a turn: wait, or press Esc first |
+| An account works again (topped up, limit over) but the session and the agents stay on the account they moved to | That is how it works (no automatic return). `/pool reset <pool>` puts them back on the pool's first account |
 | Every request fails with "quota exceeded … on every account of pool" | All accounts of the pool are cooling down: `/pool` shows until when; `/pool clear` forgets cooldowns (it cannot reset the provider's limit) |
 | A session moved to an API key and you did not want per-token billing | `/pool remove anthropic <api-key-account>` takes it out of the chat pool |
 | `pi -p "/pool"` in Git Bash says something about `C:/Program Files/Git/pool` | Git Bash rewrites arguments starting with `/`. Use PowerShell, or type `//pool` |

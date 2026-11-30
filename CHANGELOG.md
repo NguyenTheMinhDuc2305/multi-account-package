@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.3]
+
+- `/pool reset <pool>`: back to the pool's first account after it is usable again (topped up, limit over). Forgets the cooldowns of the pool's accounts, drops the account each of its agents remembered (they start by pool priority on their next run; an agent running now finishes its run first), and switches this session to the first logged-in account by priority. Other Pi windows' main sessions are listed, not changed.
+- Tests: the remembered account and a running agent (unit); the main session and an agent of custom-pi-subagent-package going back after a reset (e2e with real Pi).
+
 ## [0.3.2]
 
 - Add `codex_web_search` using ChatGPT OAuth and Codex Responses SSE, with cited results and pool failover. Automatic `codex-search` pool, `/pool tool` configuration and status; search tools are offered only to their matching model family with a logged-in eligible account. No credentials are stored by the search tools.

@@ -40,6 +40,46 @@ test("releasing remembers the owner's last account", () => {
 	assert.equal(book.last("scout@project"), "anthropic-account-3");
 });
 
+test("forget (/pool reset): owners on the given accounts start by priority again; a running agent's account is not remembered when it ends", () => {
+	withDir((dir) => {
+		const path = join(dir, "leases.json");
+		const a = new LeaseBook({ store: leaseStore(path), isAlive: () => true });
+		const b = new LeaseBook({ store: leaseStore(path), isAlive: () => true }); // another Pi window
+		// Three agents: two ended on account 4 and 3, one is running on account 4 now (in the other window).
+		for (const [key, owner, account] of [["s1", "researcher", "anthropic-account-4"], ["s2", "planner", "anthropic-account-3"]] as const) {
+			a.hold(key, { account, kind: "agent", label: `agent ${owner}`, pid: 1 });
+			a.release(key, owner);
+		}
+		b.hold("s3", { account: "anthropic-account-4", kind: "agent", label: "agent solver", pid: 2 });
+		b.hold("m1", { account: "anthropic-account-4", kind: "main", label: "main session", pid: 2 });
+
+		const done = a.forget(["anthropic-account-4"]);
+		assert.deepEqual(done.owners, ["researcher"]);
+		assert.deepEqual(done.running.map((h) => `${h.key}:${h.lease.label}`), ["s3:agent solver"], "main sessions are not agents");
+		assert.equal(a.last("researcher"), undefined, "starts by pool priority on its next run");
+		assert.equal(a.last("planner"), "anthropic-account-3", "an owner on another account keeps it");
+
+		// The running agent keeps working (heartbeats, same account), then ends: nothing is remembered.
+		b.touch(["s3"]);
+		b.hold("s3", { account: "anthropic-account-4", kind: "agent", label: "agent solver", pid: 2 });
+		b.release("s3", "solver");
+		assert.equal(a.last("solver"), undefined);
+		// A later run is remembered as usual.
+		b.hold("s4", { account: "anthropic-account-3", kind: "agent", label: "agent solver", pid: 2 });
+		b.release("s4", "solver");
+		assert.equal(a.last("solver"), "anthropic-account-3");
+	});
+});
+
+test("forget: an agent that moves to another account after the reset is remembered there", () => {
+	const book = new LeaseBook({ isAlive: () => true });
+	book.hold("s1", { account: "anthropic-account-4", kind: "agent", label: "agent scout", pid: 1 });
+	book.forget(["anthropic-account-4"]);
+	book.hold("s1", { account: "anthropic", kind: "agent", label: "agent scout", pid: 1 }); // failover during the run
+	book.release("s1", "scout");
+	assert.equal(book.last("scout"), "anthropic");
+});
+
 test("leases of dead processes and stale heartbeats do not count", () => {
 	let now = 1_000_000;
 	const book = new LeaseBook({ now: () => now, isAlive: (pid) => pid !== 99 });

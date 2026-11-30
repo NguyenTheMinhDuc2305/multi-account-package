@@ -802,10 +802,58 @@ export default function multipleAccount(pi: ExtensionAPI) {
 				})()
 			: "");
 
+	/** "researcher (Telco-d083823891)" for an agent's session file; anything else as it is. */
+	const ownerName = (owner: string) => {
+		const parts = owner.split(/[\\/]/).filter(Boolean);
+		const file = parts.at(-1) ?? owner;
+		return parts.length >= 2 && file.endsWith(".jsonl") ? `${file.slice(0, -".jsonl".length)} (${parts.at(-2)})` : owner;
+	};
+
+	/**
+	 * /pool reset <pool>: back to the pool's first account. Sessions and agents stay on the account
+	 * they moved to when one ran out; after that account is usable again (topped up, limit over),
+	 * this forgets the cooldowns of the pool's accounts, makes its agents start by priority on their
+	 * next run, and switches this session to the first account.
+	 */
+	const reset = async (ctx: ExtensionContext, name: string | undefined): Promise<void> => {
+		if (!pools.ok) throw new EditError(`the pools in ${settingsPath} are not valid: ${pools.errors.join("; ")}`);
+		const names = [...pools.value.pools.keys()];
+		if (!name) throw new EditError(`usage: /pool reset <pool>   (pools: ${names.join(", ")})`);
+		const pool = pools.value.pools.get(name);
+		if (!pool) throw new EditError(`no pool "${name}" (pools: ${names.join(", ")})`);
+		const members = pool.members.map((m) => m.account);
+		const first = members.find((a) => loggedIn.has(a));
+		if (!first) throw new EditError(`pool "${name}" has no logged-in account; log one in with /login`);
+		const others = members.filter((a) => a !== first);
+
+		let cleared = 0;
+		for (const account of members) cleared += cooldowns.clear(account);
+		const { owners, running } = leases.forget(others);
+		const windows = leases.holders().filter((h) => h.lease.kind === "main" && h.key !== mainSessionId && others.includes(h.lease.account));
+
+		const lines = [`${PREFIX}: pool "${name}" reset: ${describe(first)} is used first again`];
+		lines.push(`  cooldowns cleared: ${cleared}`);
+		if (owners.length > 0) lines.push(`  back to it on their next run: ${owners.map(ownerName).sort().join(", ")}`);
+		for (const h of running) lines.push(`  ${h.lease.label} is running on ${h.lease.account} now: it finishes this run there, then starts from ${first}`);
+		if (owners.length === 0 && running.length === 0 && !pool.isSearch) lines.push("  no agent had moved to another account");
+		for (const h of windows) lines.push(`  another Pi window (pid ${h.lease.pid}) uses ${h.lease.account}: run /pool reset ${name} or /switch-account ${first} there`);
+		const skipped = members.filter((a) => !loggedIn.has(a) && members.indexOf(a) < members.indexOf(first));
+		if (skipped.length > 0) lines.push(`  note: ${skipped.join(", ")} come${skipped.length === 1 ? "s" : ""} before it in the pool but ${skipped.length === 1 ? "is" : "are"} not logged in`);
+
+		const model = ctx.model;
+		const family = model ? familyOf(model.provider, families) : undefined;
+		const here = !!model && family === pool.family && !pool.isSearch && routeOf(pools.value, pool.family, model.id) === pool;
+		if (here && model.provider === first) lines.push(`  this session already uses ${first}`);
+		say(ctx, lines.join("\n"));
+		// Like /switch-account <first>: same model and thinking level; refused while a turn is running.
+		if (here && model.provider !== first) await switchTo(ctx, first);
+	};
+
 	const poolHelp = () =>
 		[
 			"/pool                  pools, their accounts, cooldowns and who uses which account",
 			"/pool clear [account]  forget cooldowns (all, or of one account)",
+			"/pool reset <pool>     back to the pool's first account: forget its cooldowns, agents start from it again, this session switches to it",
 			"",
 			"Edit (validated, then saved to multiple-account.json):",
 			...Object.values(EDIT_USAGE).map((u) => `/pool ${u}`),
@@ -827,8 +875,8 @@ export default function multipleAccount(pi: ExtensionAPI) {
 		const members = (name: string | undefined) => (name ? (resolved?.pools.get(name)?.members.map((m) => m.account) ?? []) : []);
 		const accountsFor = (family: string | undefined) => [...loggedIn].filter((id) => !family || familyOf(id, families) === family).sort();
 		let candidates: string[] = [];
-		if (at === 0) candidates = ["status", "help", "clear", ...EDIT_COMMANDS];
-		else if (["delete", "models", "default"].includes(sub!) && at === 1) candidates = poolNames;
+		if (at === 0) candidates = ["status", "help", "clear", "reset", ...EDIT_COMMANDS];
+		else if (["delete", "models", "default", "reset"].includes(sub!) && at === 1) candidates = poolNames;
 		else if (sub === "default" && at === 2) candidates = ["on", "off"];
 		else if (sub === "models" && at === 2) candidates = [...modelIds(poolFamily(a1) ?? ""), "none"];
 		else if (sub === "add") candidates = at === 1 ? poolNames : at === 2 ? accountsFor(poolFamily(a1)).filter((id) => !members(a1).includes(id)) : [];
@@ -903,7 +951,7 @@ export default function multipleAccount(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("pool", {
-		description: "Account pools: status | add | remove | priority | new | models | default | delete | tool | clear (/pool help)",
+		description: "Account pools: status | add | remove | priority | new | models | default | delete | tool | clear | reset (/pool help)",
 		getArgumentCompletions: poolCompletions,
 		handler: async (args, ctx) => {
 			begin(ctx);
@@ -915,7 +963,8 @@ export default function multipleAccount(pi: ExtensionAPI) {
 				else if (sub === "clear") {
 					const n = cooldowns.clear(arg);
 					say(ctx, `${PREFIX}: cleared ${n} cooldown(s)${arg ? ` of ${arg}` : ""}`);
-				} else if (EDIT_COMMANDS.includes(sub)) say(ctx, edit(argv));
+				} else if (sub === "reset") await reset(ctx, arg);
+				else if (EDIT_COMMANDS.includes(sub)) say(ctx, edit(argv));
 				else say(ctx, `${PREFIX}: unknown subcommand "${sub}"\n\n${poolHelp()}`, "warning");
 			} catch (error) {
 				say(ctx, `${PREFIX}: ${errorText(error)}`, error instanceof EditError ? "warning" : "error");

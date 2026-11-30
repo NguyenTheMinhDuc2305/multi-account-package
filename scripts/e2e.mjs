@@ -404,6 +404,30 @@ try {
 		}
 		console.log();
 	}
+
+	// The pool is now: 0. account 3 (C), 1. account 1 (A), 2. account 2 (B); the session is on account 1.
+	limited.add(KEY_C);
+	await scenario("20. The first account of the pool runs out: the session moves on and stays there", ["-p", "/switch-account anthropic-account-3", "hello"], (out, keys) => [
+		["tried C, answered by A", keys.join() === `${KEY_C},${KEY_A}`],
+		["said so", /anthropic-account-3 \(Night · night@example\.com\) → anthropic \(rate_limit \(429\)\)\. This session now uses anthropic/.test(out)],
+	]);
+	limited.delete(KEY_C); // topped up
+
+	await scenario("21. /pool reset: cooldowns forgotten, the session is back on the pool's first account", ["-p", "/pool reset anthropic", "hi"], (out, keys) => [
+		["says which account is first again", /pool "anthropic" reset: anthropic-account-3 \(Night · night@example\.com\) is used first again/.test(out)],
+		["the cooldown of account 3 is cleared", /cooldowns cleared: 1/.test(out)],
+		["no agent to move", /no agent had moved to another account/.test(out)],
+		["the session switched to it", /switched anthropic → anthropic-account-3 \(Night · night@example\.com\) · claude-opus-4-8/.test(out)],
+		["the next request goes to account 3 only (not to the next account, as while it cooled)", keys.join() === KEY_C],
+		["recorded in the session file", readFileSync(session, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.type === "model_change").at(-1)?.provider === "anthropic-account-3"],
+	]);
+
+	await scenario("22. /pool reset again changes nothing; without or with an unknown pool it explains", ["-p", "/pool reset anthropic", "/pool reset", "/pool reset nope"], (out, keys) => [
+		["already on the first account", /cooldowns cleared: 0/.test(out) && /this session already uses anthropic-account-3/.test(out) && !/switched/.test(out)],
+		["usage with the pool names", /usage: \/pool reset <pool> {3}\(pools: .*anthropic.*\)/.test(out)],
+		["unknown pool", /no pool "nope" \(pools: /.test(out)],
+		["no model request", keys.length === 0],
+	]);
 } finally {
 	server.close();
 	if (KEEP) console.log(`Kept: ${dir}`);
