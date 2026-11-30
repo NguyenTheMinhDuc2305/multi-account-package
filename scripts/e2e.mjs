@@ -23,6 +23,8 @@ const KEY_C = "sk-ant-oat01-fake-C-revoked";
 const KEY_D = "sk-ant-api03-fake-D";
 /** Keys whose chat requests are refused with 429, like an account that ran out. */
 const limited = new Set();
+/** Keys whose credit balance is empty: Anthropic answers 400 invalid_request_error. */
+const broke = new Set();
 const jwt = (accountId) => {
 	const enc = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
 	return `${enc({ alg: "none" })}.${enc({ "https://api.openai.com/auth": { chatgpt_account_id: accountId } })}.sig`;
@@ -95,6 +97,10 @@ const server = http.createServer((req, res) => {
 		}
 
 		seen.push({ key, model, kind: "chat", tools });
+		if (broke.has(key)) {
+			res.writeHead(400, { "content-type": "application/json" });
+			return res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits." } }));
+		}
 		if (limited.has(key)) {
 			res.writeHead(429, { "content-type": "application/json", "retry-after": "120" });
 			return res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "This request would exceed your account's rate limit." } }));
@@ -427,6 +433,22 @@ try {
 		["usage with the pool names", /usage: \/pool reset <pool> {3}\(pools: .*anthropic.*\)/.test(out)],
 		["unknown pool", /no pool "nope" \(pools: /.test(out)],
 		["no model request", keys.length === 0],
+	]);
+
+	// The pool is 0. account 3 (C), 1. account 1 (A), 2. account 2 (B); the session is on account 3.
+	broke.add(KEY_C);
+	await scenario("23. Account 3's credit balance is empty (Anthropic: 400): the request moves to the next account", ["-p", "hello"], (out, keys) => [
+		["tried C, answered by A", keys.join() === `${KEY_C},${KEY_A}`],
+		["said so, as billing", /anthropic-account-3 \(Night · night@example\.com\) → anthropic \(billing \(400\)\)\. This session now uses anthropic/.test(out)],
+	]);
+	await scenario("24. /pool shows account 3 cooling down for billing", ["-p", "/pool"], (out, keys) => [
+		["cooling ~60 minutes, billing", /anthropic-account-3 \(Night · night@example\.com\) +subscription · cooling (59m\d\ds|60m00s|1h00m) \(billing \(400\)/.test(out)],
+		["no model request", keys.length === 0],
+	]);
+	broke.delete(KEY_C); // topped up
+	await scenario("25. Topped up: /pool reset puts the session back on account 3", ["-p", "/pool reset anthropic", "hi"], (out, keys) => [
+		["the billing cooldown is cleared", /cooldowns cleared: 1/.test(out)],
+		["answered by C", keys.join() === KEY_C],
 	]);
 } finally {
 	server.close();

@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.4]
+
+- Fixed: an Anthropic API key without credit was not recognised. Anthropic reports it as `400 invalid_request_error` ("Your credit balance is too low to access the Anthropic API"), and every 400 was treated as a malformed request: no cooldown, no move to the next account, `/pool` showed the account as fine. It is billing now: the account cools down for an hour (every model) and the request moves to the next account of the pool; with no other account, the error says when it is tried again (custom-competition-package 0.3.14 waits for that instead of failing the step). Other 400s still pass through.
+- Tests: classification (with and without a captured status, other 400s unchanged), router failover and the single-account error, e2e with a fake upstream answering 400 (move to the next account, `/pool` cooldown, `/pool reset` after topping up).
+
 ## [0.3.3]
 
 - `/pool reset <pool>`: back to the pool's first account after it is usable again (topped up, limit over). Forgets the cooldowns of the pool's accounts, drops the account each of its agents remembered (they start by pool priority on their next run; an agent running now finishes its run first), and switches this session to the first logged-in account by priority. Other Pi windows' main sessions are listed, not changed.

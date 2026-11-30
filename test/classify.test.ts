@@ -31,6 +31,27 @@ test("overload, 5xx, 400 and aborts pass through", () => {
 	assert.equal(classifyFailure({ message: "overloaded_error: Overloaded" }).failover, false);
 });
 
+test("an empty credit balance (Anthropic answers 400) is the account's billing; other 400s are not the account's fault", () => {
+	const body = '{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}';
+	for (const info of [{ status: 400, message: body }, { message: `400 ${body}` }]) {
+		const v = classifyFailure(info);
+		assert.ok(v.failover, JSON.stringify(info).slice(0, 40));
+		if (v.failover) {
+			assert.equal(v.kind, "billing");
+			assert.equal(v.scope, "account", "every model of that account");
+			assert.equal(v.reason, "billing (400)");
+		}
+	}
+	for (const message of [
+		'400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content: tool_use ids must be unique"}}',
+		'400 {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1200000 tokens > 1000000 maximum"}}',
+		'400 {"type":"error","error":{"type":"invalid_request_error","message":"This model is not available, rate limit tiers differ"}}',
+	]) {
+		assert.equal(classifyFailure({ status: 400, message }).failover, false, message.slice(60, 110));
+		assert.equal(classifyFailure({ message }).failover, false, "without a captured status either");
+	}
+});
+
 test("falls back to the message when no status was captured", () => {
 	const v = classifyFailure({ message: '429 {"type":"error","error":{"type":"rate_limit_error","message":"x"}}' });
 	assert.ok(v.failover && v.kind === "rate_limit");

@@ -71,7 +71,7 @@ export function parseRetryAfterMs(headers: Record<string, string> | undefined, n
 }
 
 function statusFromMessage(message: string): number | undefined {
-	const m = /\b(401|402|403|404|429|529|5\d\d)\b/.exec(message);
+	const m = /\b(400|401|402|403|404|429|529|5\d\d)\b/.exec(message);
 	return m ? Number(m[1]) : undefined;
 }
 
@@ -114,10 +114,16 @@ export function classifyFailure(info: FailureInfo, now = Date.now()): Verdict {
 		case undefined:
 			kind = byType();
 			break;
+		case 400:
+			// A malformed request is not the account's fault: whichever account sends it gets a 400.
+			// Except an empty balance, which Anthropic reports as 400 invalid_request_error ("Your credit
+			// balance is too low to access the Anthropic API"): that is this account's billing.
+			kind = /credit balance is too low|billing_error/i.test(message) ? "billing" : undefined;
+			break;
 		default:
-			// 529/5xx/400 etc. are not account-specific. (Some gateways report quota as 4xx text; still
+			// 529/5xx etc. are not account-specific. (Some gateways report quota as 4xx text; still
 			// honour an explicit rate-limit message for other 4xx codes.)
-			kind = status >= 400 && status < 500 && status !== 400 && status !== 413 ? byType() : undefined;
+			kind = status >= 400 && status < 500 && status !== 413 ? byType() : undefined;
 	}
 	if (!kind) return { failover: false };
 

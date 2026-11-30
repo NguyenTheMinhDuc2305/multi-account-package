@@ -35,7 +35,7 @@ function stream(kind: "ok" | "fail" | "mid", text: string): AssistantMessageEven
 	return s;
 }
 
-type Behaviour = "ok" | "429" | "401" | "529" | "mid429" | "nologin" | "throw";
+type Behaviour = "ok" | "429" | "401" | "529" | "mid429" | "nologin" | "throw" | "nocredit";
 
 function run(order: string[], behaviour: Record<string, Behaviour>, cooldowns = new CooldownTracker()) {
 	const calls: string[] = [];
@@ -49,6 +49,11 @@ function run(order: string[], behaviour: Record<string, Behaviour>, cooldowns = 
 		if (b === "429") return { stream: stream("fail", "rate_limit_error"), response: { status: 429, headers: { "retry-after": "120" } } };
 		if (b === "401") return { stream: stream("fail", "authentication_error: OAuth access token has been revoked"), response: { status: 401 } };
 		if (b === "529") return { stream: stream("fail", "overloaded_error"), response: { status: 529 } };
+		if (b === "nocredit")
+			return {
+				stream: stream("fail", '400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}'),
+				response: { status: 400 },
+			};
 		if (b === "mid429") return { stream: stream("mid", ""), response: { status: 200 } };
 		return { stream: stream("ok", `served by ${account}`), response };
 	};
@@ -102,6 +107,20 @@ test("overload (529) is not the account's fault: no switch", async () => {
 	assert.equal(final.stopReason, "error");
 	assert.deepEqual(r.calls, ["a1"]);
 	assert.equal(r.cooldowns.get("a1", "opus"), undefined);
+});
+
+test("an empty credit balance (400): the next account serves; the account cools down for every model", async () => {
+	const r = run(["a1", "a2"], { a1: "nocredit" });
+	assert.equal(textOf((await r.result()).final), "served by a2");
+	assert.deepEqual(r.committed()?.failures, [{ account: "a1", reason: "billing (400)" }]);
+	assert.ok(r.cooldowns.get("a1", "another-model"), "billing is account-wide");
+});
+
+test("an empty credit balance on the only account: one error saying when it is tried again", async () => {
+	const r = run(["a1"], { a1: "nocredit" });
+	const { final } = await r.result();
+	assert.equal(final.stopReason, "error");
+	assert.match(final.errorMessage ?? "", /quota exceeded or unavailable on every account of pool "anthropic" \(a1: billing \(400\), usable again in 1h00m\)/);
 });
 
 test("not logged in: skipped without a cooldown", async () => {

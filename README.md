@@ -40,7 +40,7 @@ pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package
 pi update --extensions
 
 # Optional: pin a released version instead (stays there until you install another tag)
-pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package@v0.3.3
+pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package@v0.3.4
 
 # Check what is installed
 pi list
@@ -115,9 +115,10 @@ You pick the account (`/switch-account`, or `/model` → `anthropic-account-2/�
 |---|---|
 | 429 / usage or rate limit | yes |
 | 402 billing | yes |
+| 400 `Your credit balance is too low` (how Anthropic reports an API key without credit) | yes, as billing |
 | 401 expired or revoked login | yes |
 | 403 / 404 for that model | yes |
-| 5xx, 529 overloaded (the provider's side) | no: the error is shown as usual |
+| 5xx, 529 overloaded (the provider's side), any other 400 (a malformed request fails on every account) | no: the error is shown as usual |
 
 then:
 
@@ -280,6 +281,7 @@ Every key is optional; the `/pool` and `/label-account` commands write this file
 | `/login` does not offer "Anthropic (account 2)" | The package is not loaded: `pi list`, then restart Pi. A warning at startup names a conflicting package (`pi-multi-account`, `pi-account-pools`): remove it |
 | `401 … has been revoked` on an account | The same subscription was logged into two slots, or the login expired: `/login` → that account's entry again, with the right account |
 | `/switch-account` is refused | Pi is working on a turn: wait, or press Esc first |
+| `Your credit balance is too low to access the Anthropic API` | That API key has no credit: the account cools down for an hour and requests go to the next account of the pool. If it was the only one, the request fails with "usable again in 1h00m". After topping it up: `/pool reset <pool>` (or `/pool clear <account>`) |
 | An account works again (topped up, limit over) but the session and the agents stay on the account they moved to | That is how it works (no automatic return). `/pool reset <pool>` puts them back on the pool's first account |
 | Every request fails with "quota exceeded … on every account of pool" | All accounts of the pool are cooling down: `/pool` shows until when; `/pool clear` forgets cooldowns (it cannot reset the provider's limit) |
 | A session moved to an API key and you did not want per-token billing | `/pool remove anthropic <api-key-account>` takes it out of the chat pool |
