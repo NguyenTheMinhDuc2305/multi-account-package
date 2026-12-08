@@ -8,7 +8,7 @@ import { emptyLeases, LEASE_STALE_MS, LeaseBook, type LeaseState } from "../src/
 import { cooldownStore, JsonFileStore } from "../src/state-file.ts";
 
 const leaseStore = (path: string) =>
-	new JsonFileStore<LeaseState>(path, { version: 1, empty: emptyLeases, parse: (raw) => ({ leases: raw.leases as any, last: raw.last as any }) });
+	new JsonFileStore<LeaseState>(path, { version: 1, locked: true, empty: emptyLeases, parse: (raw) => ({ leases: raw.leases as any, last: raw.last as any }) });
 
 function withDir(fn: (dir: string) => void) {
 	const dir = mkdtempSync(join(tmpdir(), "mapkg-"));

@@ -97,7 +97,7 @@ const server = http.createServer((req, res) => {
 		}
 
 		seen.push({ key, model, kind: "chat", tools });
-		if (broke.has(key)) {
+		if (broke.has(key) || (key === KEY_A && JSON.stringify(parsed.messages).includes("E2E_FAILOVER_ON_A"))) {
 			res.writeHead(400, { "content-type": "application/json" });
 			return res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits." } }));
 		}
@@ -222,6 +222,15 @@ function rpcSession() {
 			for (let t = 0; t < 300 && notes.length === n; t++) await new Promise((r) => setTimeout(r, 100));
 			return notes.slice(n).join("\n");
 		},
+		/** Wait until a note matches (without sending anything). */
+		async waitFor(pattern, ms) {
+			for (let t = 0; t < ms / 100; t++) {
+				if (notes.some((n) => pattern.test(n))) return true;
+				await new Promise((r) => setTimeout(r, 100));
+			}
+			return false;
+		},
+		all: () => notes.join("\n"),
 		close: () => killTree(child),
 	};
 }
@@ -328,7 +337,8 @@ try {
 		["anthropic pool, automatic", /\nanthropic · default: Anthropic models no other pool claims · automatic/.test(out)],
 		[
 			"subscriptions by number, then the API key",
-			/ 1\. anthropic +subscription\n +2\. anthropic-account-2 \(Work · work@example\.com\) +subscription · ● this session\n +3\. anthropic-account-3 \(Night · night@example\.com\) +subscription\n +4\. anthropic-account-4 +API key \(billed per token\)/.test(out),
+			// Account 1's fake 5h window is at 100% (scenario 7 cached it): it takes no new agent project.
+			/ 1\. anthropic +subscription · usage 5h session 100% ≥ 85%: no new project\n +2\. anthropic-account-2 \(Work · work@example\.com\) +subscription · ● this session\n +3\. anthropic-account-3 \(Night · night@example\.com\) +subscription\n +4\. anthropic-account-4 +API key \(billed per token\)/.test(out),
 		],
 		["anthropic-search holds the API key only", /\nanthropic-search · anthropic_web_search \(claude-haiku-5-5, ≤5 searches\) · automatic\n +1\. anthropic-account-4 +API key/.test(out)],
 		["this session's pool", /This session: anthropic-account-2 \(Work · work@example\.com\) · claude-opus-4-8 → pool "anthropic"/.test(out)],
@@ -367,6 +377,12 @@ try {
 		["every account was tried, the cooling one last", keys.slice(0, 4).join() === `${KEY_A},${KEY_C},${KEY_D},${KEY_B}`],
 	]);
 	limited.clear();
+
+	await scenario("15b. Account 1's 5h window is full (usage 100%): its cooldown lasts until that window resets", ["-p", "/pool"], (out, keys) => [
+		["cooling ~2h with the window's reset time", /\n +\d+\. anthropic +subscription · cooling (1h5\dm|2h00m) \(rate_limit \(429\) · 5h session full until \d\d:\d\d, claude-opus-4-8\)/.test(out)],
+		["account 2 (35%) keeps its Retry-After cooldown", /anthropic-account-2 \(Work · work@example\.com\) +subscription · cooling (1m\d\ds|2m00s) \(rate_limit \(429\), claude-opus-4-8\)/.test(out)],
+		["no model request", keys.length === 0],
+	]);
 
 	await scenario("16. Clear the cooldowns", ["-p", "/pool clear", "hi"], (out, keys) => [
 		["cleared", /cleared 4 cooldown\(s\)/.test(out)],
@@ -450,6 +466,75 @@ try {
 		["the billing cooldown is cleared", /cooldowns cleared: 1/.test(out)],
 		["answered by C", keys.join() === KEY_C],
 	]);
+
+	await scenario(
+		"26. An account in two chat pools (fable with a model list + default anthropic) stays valid in both",
+		["-p", "/pool new fable anthropic-account-3 --models claude-fable-5-2", "/pool"],
+		(out, keys) => {
+			const file = JSON.parse(readFileSync(join(dir, "multiple-account.json"), "utf8"));
+			const anthropicAccounts = file.pools?.anthropic?.members?.map((m) => m.account) ?? [];
+			const fableAccounts = file.pools?.fable?.members?.map((m) => m.account) ?? [];
+			return [
+				["created without taking it out of anthropic", /created pool "fable"/.test(out) && !/removed from/.test(out)],
+				["fable and anthropic both hold account 3", fableAccounts.join(",") === "anthropic-account-3" && anthropicAccounts.includes("anthropic-account-3")],
+				["the pools are valid", !/not valid/.test(out) && /\nfable · models: claude-fable-5-2/.test(out)],
+				["no model request", keys.length === 0],
+			];
+		},
+	);
+
+	await scenario("26b. Take account 3 out of anthropic and put the session on account 1 for the agent checks",
+		["-p", "/pool remove anthropic anthropic-account-3", "/switch-account anthropic", "/label-account anthropic threshold off"], (out) => [
+			["removed", /removed anthropic-account-3 → pool "anthropic"/.test(out)],
+			["switched to account 1", /switched anthropic-account-3 .*→ anthropic · /.test(out)],
+			// Its fake 5h window is at 100%: without this, the default 85% threshold keeps new projects off it.
+			["usage threshold of account 1 off", /anthropic: usage threshold off/.test(out)],
+		]);
+
+	await scenario("27. Persistent agent acquire/release boundaries, duplicate acquire and sticky requests",
+		["-e", join(PKG, "scripts", "acquire-e2e.ts"), "-p", "/test-agent-runs"], (out, keys) => [
+			["new/resumed runs reselect; duplicate acquire and failed release recover safely", out.includes("AGENT RUN BOUNDARIES PASS")],
+			["release lock timeout is surfaced without crashing", out.includes("multiple-account: Lease lock busy:")],
+			["requests stay on acquired account even when another is free", keys.join() === `${KEY_B},${KEY_B},${KEY_A},${KEY_A},${KEY_A},${KEY_B},${KEY_B},${KEY_A}`],
+			["agent leases released", (() => {
+				const state = JSON.parse(readFileSync(join(dir, "multiple-account-leases.json"), "utf8"));
+				return !Object.keys(state.leases).some((key) => key.startsWith("e2e-"));
+			})()],
+		]);
+
+	await scenario("28. Project limits, FIFO queue and the all-cooling refusal at acquire (runs are not started)",
+		["-e", join(PKG, "scripts", "acquire-e2e.ts"), "-p", "/label-account anthropic projects 1", "/label-account anthropic-account-2 projects 1", "/label-account anthropic-account-2", "/test-agent-limits", "/pool", "/switch-account list", "/label-account anthropic projects off", "/label-account anthropic-account-2 projects off"],
+		(out, keys) => [
+			["limits saved", /anthropic takes agent runs of at most 1 project at a time/.test(out) && JSON.parse(readFileSync(join(dir, "multiple-account.json"), "utf8")).accounts?.anthropic?.usageThreshold === "off"],
+			["/label-account shows limit and threshold", /anthropic-account-2 is "Work · work@example\.com" · at most 1 project at a time · no new project at 85% usage \(default\)/.test(out)],
+			["limits, same-project sharing, FIFO and cooling refusal", out.includes("AGENT LIMITS PASS")],
+			["/pool shows the limit and the waiting project", /\n +\d+\. anthropic +subscription .*projects 0\/1.*threshold off/.test(out) && /waiting for an account \(oldest first\): 1\. .*e2e-p4/.test(out)],
+			["/switch-account list shows the limits", /anthropic-account-2 \(Work · work@example\.com\) · projects ≤ 1/.test(out)],
+			["limits removed again", /anthropic-account-2 has no project limit/.test(out)],
+			["no model request (refused runs never reach the provider)", keys.length === 0],
+		]);
+
+	{
+		console.log("=== 29. /pool reset in one window: another open window on that pool goes back to the first account once, when idle");
+		const open = rpcSession();
+		const moved = await open.ask("/switch-account anthropic-account-2");
+		const { out } = await pi("-p", "/pool reset anthropic");
+		const followed = await open.waitFor(/switched anthropic-account-2 .*→ anthropic · /, 15_000);
+		await new Promise((r) => setTimeout(r, 4000));
+		const all = open.all();
+		open.close();
+		console.log([moved, out, all].join("\n").split("\n").map((l) => `  | ${l}`).join("\n"));
+		for (const [label, ok] of [
+			["the other window started on account 2", /switched anthropic → anthropic-account-2/.test(moved)],
+			["the reset says other windows follow", /it switches to anthropic by itself when idle/.test(out)],
+			["the other window followed", followed && /pool "anthropic" was reset in another Pi window; this session goes back to anthropic/.test(all)],
+			["only once", (all.match(/was reset in another Pi window/g) ?? []).length === 1],
+		]) {
+			console.log(`  ${ok ? "PASS" : "FAIL"} ${label}`);
+			if (!ok) failures++;
+		}
+		console.log();
+	}
 } finally {
 	server.close();
 	if (KEEP) console.log(`Kept: ${dir}`);

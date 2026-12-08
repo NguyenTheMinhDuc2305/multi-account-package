@@ -7,6 +7,10 @@ export type LabelArgs =
 	| { kind: "show"; account: string }
 	| { kind: "set"; account: string; name?: string; email?: string }
 	| { kind: "clear"; account: string }
+	/** Project limit: a number, or null = no limit. */
+	| { kind: "projects"; account: string; maxProjects: number | null }
+	/** Usage threshold: percent, "off", or null = back to the default. */
+	| { kind: "threshold"; account: string; threshold: number | "off" | null }
 	| { kind: "error"; error: string };
 
 export const LABEL_USAGE = [
@@ -15,6 +19,8 @@ export const LABEL_USAGE = [
 	"/label-account <account> name <text>             set only the name",
 	"/label-account <account> email <address>         set only the email",
 	"/label-account <account> clear                   forget both",
+	"/label-account <account> projects <n|off>        at most n projects' agent runs at a time (off = no limit)",
+	"/label-account <account> threshold <percent|off|default>  no new project at this usage (default 85%)",
 ].join("\n");
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -56,6 +62,23 @@ export function parseLabelArgs(argv: readonly string[]): LabelArgs {
 	if (rest.length === 1 && rest[0]!.toLowerCase() === "clear") return { kind: "clear", account };
 
 	const field = rest[0]!.toLowerCase();
+	if (field === "projects" && rest.length === 2) {
+		const value = rest[1]!.toLowerCase();
+		if (value === "off" || value === "none") return { kind: "projects", account, maxProjects: null };
+		const n = Number(value);
+		return Number.isInteger(n) && n >= 1 && n <= 1000
+			? { kind: "projects", account, maxProjects: n }
+			: { kind: "error", error: `projects takes a whole number from 1 (or off), not "${rest[1]}"` };
+	}
+	if (field === "threshold" && rest.length === 2) {
+		const value = rest[1]!.toLowerCase();
+		if (value === "off") return { kind: "threshold", account, threshold: "off" };
+		if (value === "default") return { kind: "threshold", account, threshold: null };
+		const n = Number(value.replace(/%$/, ""));
+		return Number.isFinite(n) && n > 0 && n <= 100
+			? { kind: "threshold", account, threshold: n }
+			: { kind: "error", error: `threshold takes a percent from 1 to 100 (or off, default), not "${rest[1]}"` };
+	}
 	if (field === "name" && rest.length > 1) return { kind: "set", account, name: rest.slice(1).join(" ") };
 	if (field === "email" && rest.length > 1) {
 		const email = rest.slice(1).join("").trim();

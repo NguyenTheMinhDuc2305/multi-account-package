@@ -8,6 +8,8 @@ export interface FamilyView {
 	loggedIn: AccountInfo[];
 	/** How the next free account appears in /login, when there is one. */
 	nextLogin?: string;
+	/** Extra text per account id, e.g. "projects ≤ 2 · threshold 90%". */
+	details?: Readonly<Record<string, string>>;
 }
 
 export function formatList(views: readonly FamilyView[], current: string | undefined): string {
@@ -16,7 +18,8 @@ export function formatList(views: readonly FamilyView[], current: string | undef
 		lines.push("", `${view.name}`);
 		if (view.loggedIn.length === 0) lines.push("  (none logged in)");
 		for (const account of view.loggedIn) {
-			lines.push(`  ${account.id === current ? "●" : " "} ${describeAccount(account)}`);
+			const detail = view.details?.[account.id];
+			lines.push(`  ${account.id === current ? "●" : " "} ${describeAccount(account)}${detail ? ` · ${detail}` : ""}`);
 		}
 		if (view.nextLogin) lines.push(`  add another: /login → "${view.nextLogin}"`);
 	}

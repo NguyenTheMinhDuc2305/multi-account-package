@@ -85,6 +85,28 @@ export class CooldownTracker {
 		return entry;
 	}
 
+	/**
+	 * Move the end of an existing cooldown LATER, to a known time (the reset of a full usage window).
+	 * Nothing happens when the entry is gone meanwhile (a success, /pool clear): the account is
+	 * not put back into a cooldown by a late answer. Returns the entry when it was changed.
+	 */
+	setUntil(account: string, model: string, until: number, reason: string | ((old: string) => string)): CooldownEntry | undefined {
+		const k = key(account, model);
+		this.#sync();
+		// Only ever later: a longer cooldown (Retry-After, another process) is kept as it is.
+		const current = this.#state.entries[k];
+		if (!current || current.until >= until) return undefined;
+		let changed: CooldownEntry | undefined;
+		this.#mutate((state) => {
+			const entry = state.entries[k];
+			if (!entry || entry.until >= until) return; // fresh state: someone may have extended it meanwhile
+			entry.until = until;
+			entry.reason = typeof reason === "function" ? reason(entry.reason) : reason;
+			changed = { ...entry };
+		});
+		return changed;
+	}
+
 	/** Active cooldown affecting (account, model): an account-wide entry wins if it lasts longer. */
 	get(account: string, model: string): CooldownEntry | undefined {
 		this.#sync();

@@ -51,6 +51,11 @@ export interface RouterDeps {
 	 * treated as an account-wide login failure.
 	 */
 	open(account: string): Promise<Attempt | undefined>;
+	/**
+	 * A cooldown was recorded for `account` under `key` (the model id, or ANY_MODEL). Used to look up
+	 * the exact end of a limit asynchronously (usage reset time); must not throw or block.
+	 */
+	onCooldown?(account: string, key: string, verdict: FailoverVerdict): void;
 }
 
 export interface RoutePlan {
@@ -72,13 +77,18 @@ export function routeRequest(deps: RouterDeps, plan: RoutePlan, model: Model<Api
 }
 
 /** Record a cooldown for a failed attempt; returns its duration. */
-export function recordFailure(deps: Pick<RouterDeps, "cooldowns" | "policy">, account: string, modelKey: string, verdict: FailoverVerdict): number {
+export function recordFailure(deps: Pick<RouterDeps, "cooldowns" | "policy" | "onCooldown">, account: string, modelKey: string, verdict: FailoverVerdict): number {
 	const key = verdict.scope === "account" ? ANY_MODEL : modelKey;
 	const ms =
 		verdict.kind === "rate_limit"
 			? (verdict.retryAfterMs ?? deps.cooldowns.nextBackoff(account, key, deps.policy.fallbackCooldownMs, deps.policy.maxCooldownMs))
 			: FIXED_COOLDOWN_MS[verdict.kind];
 	deps.cooldowns.mark(account, key, ms, verdict.reason);
+	try {
+		deps.onCooldown?.(account, key, verdict);
+	} catch {
+		// advisory
+	}
 	return ms;
 }
 
@@ -157,7 +167,11 @@ async function pump(
 	let committed = false;
 	const commit = () => {
 		committed = true;
-		plan.onCommit?.(account, failures);
+		try {
+			plan.onCommit?.(account, failures);
+		} catch {
+			// Bookkeeping of the caller (session follows, leases): never fails a request being served.
+		}
 		for (const h of held) out.push(h);
 		held.length = 0;
 	};

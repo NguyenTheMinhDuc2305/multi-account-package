@@ -145,3 +145,46 @@ test("every account refused: one error naming each account and when it is usable
 	assert.match(final.errorMessage ?? "", /a1: rate_limit \(429\), usable again in 2m00s/);
 	assert.match(final.errorMessage ?? "", /a2: auth \(401\), usable again in 10m00s/);
 });
+
+test("every recorded cooldown is reported (for the exact reset-time lookup); a throwing hook changes nothing", async () => {
+	const seen: string[] = [];
+	const cooldowns = new CooldownTracker();
+	const open = async (account: string): Promise<Attempt | undefined> =>
+		account === "a1"
+			? { stream: stream("fail", "rate_limit_error"), response: { status: 429, headers: { "retry-after": "120" } } }
+			: account === "a2"
+				? { stream: stream("fail", "authentication_error: revoked"), response: { status: 401 } }
+				: { stream: stream("ok", `served by ${account}`), response: {} };
+	const out = routeRequest(
+		{
+			cooldowns,
+			policy: { fallbackCooldownMs: 60_000, maxCooldownMs: 600_000 },
+			open,
+			onCooldown: (account, key, verdict) => {
+				seen.push(`${account}:${key}:${verdict.kind}`);
+				throw new Error("hook failure must not break routing");
+			},
+		},
+		{ pool: "anthropic", modelKey: "opus", order: ["a1", "a2", "a3"] },
+		model,
+	);
+	const final = await out.result();
+	assert.equal(textOf(final), "served by a3");
+	assert.deepEqual(seen, ["a1:opus:rate_limit", "a2:*:auth"]);
+	assert.ok(cooldowns.get("a1", "opus"));
+});
+
+test("a throwing onCommit (session/lease bookkeeping) never fails the request being served", async () => {
+	const out = routeRequest(
+		{
+			cooldowns: new CooldownTracker(),
+			policy: { fallbackCooldownMs: 60_000, maxCooldownMs: 600_000 },
+			open: async (account) => (account === "a1" ? { stream: stream("fail", "rate_limit_error"), response: { status: 429 } } : { stream: stream("ok", `served by ${account}`), response: {} }),
+		},
+		{ pool: "anthropic", modelKey: "opus", order: ["a1", "a2"], onCommit: () => { throw new Error("Lease lock busy"); } },
+		model,
+	);
+	const final = await out.result();
+	assert.equal(final.stopReason, "stop");
+	assert.equal(textOf(final), "served by a2");
+});

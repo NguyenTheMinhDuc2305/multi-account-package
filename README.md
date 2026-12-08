@@ -122,14 +122,14 @@ You pick the account (`/switch-account`, or `/model` → `anthropic-account-2/�
 
 then:
 
-1. The account gets a **cooldown** (the time the provider gives, else 5 minutes doubling up to 60; 10 minutes for a login problem, 60 for billing).
+1. The account gets a **cooldown** (the time the provider gives, else 5 minutes doubling up to 60; 10 minutes for a login problem, 60 for billing). For a **subscription** login refused for a limit, the package then asks the account's usage in the background: when a usage window is full (100%), the cooldown lasts until that window resets (the latest of the full windows, so a full weekly window beats a full 5-hour one), e.g. `cooling 1h59m (rate_limit (429) · 5h session full until 16:40)`. API keys, and subscriptions whose usage cannot be read, keep the cooldown above.
 2. The **same request** is sent again on the next account of the model's pool (by priority, wrapping around, accounts cooling down skipped). You see no error, only a message:
    `anthropic-account-2 (Work) → anthropic-account-3 (rate_limit (429)). This session now uses anthropic-account-3.`
 3. The session **stays** on the new account, as if you had typed `/switch-account next`: it does not go back when the old account recovers. `/switch-account list` shows ● on the new account, and a resumed session continues there.
 
 #### Back to the first account: `/pool reset`
 
-Nothing goes back by itself: after A → B, this session and every agent that moved stay on B, also when A works again (you topped it up, its limit is over). To use A first again:
+During a run, recovery of A does not pull a session off B. Main sessions stay on B; agents reconsider occupancy only at their next run (see [Agents](#agents)). To restore priority preference for A:
 
 ```text
 /pool reset fable
@@ -138,16 +138,17 @@ Nothing goes back by itself: after A → B, this session and every agent that mo
 ```text
 multiple-account: pool "fable" reset: anthropic-account-3 (educa-console) is used first again
   cooldowns cleared: 1
-  back to it on their next run: researcher (Telco-d083823891)
-  agent solver is running on anthropic-account-4 now: it finishes this run there, then starts from anthropic-account-3
+  affinity cleared for their next run (least occupied, then priority): researcher (Telco-d083823891)
+  agent solver is running on anthropic-account-4 now: it finishes this run there, then chooses by occupancy and priority
 multiple-account: switched anthropic-account-4 → anthropic-account-3 (educa-console) · claude-fable-5-2 · thinking high
 ```
 
-It does three things for that pool:
+It does four things for that pool:
 
 1. Forgets the cooldowns of its accounts (like `/pool clear` for each).
-2. Makes its **agents** start from the first logged-in account by priority on their next run: the account each agent remembered is dropped. An agent running right now finishes its run where it is, then starts from the first account too. This works for agents of every Pi window (the memory is shared).
-3. Switches **this session** to the first account if its model belongs to the pool (like `/switch-account`; refused while a turn is running: run it again afterwards). Main sessions of other Pi windows are listed, not changed: run the command there too.
+2. Clears **agents'** remembered affinity on the pool's other accounts. An agent running now finishes where it is; its next run selects by occupancy, then priority, without that previous-account preference. The first account wins when it is among the least occupied ready accounts. This works across Pi windows (the memory is shared).
+3. Switches **this session** to the first account if its model belongs to the pool (like `/switch-account`: same model and thinking level). While a turn is running it switches when the turn is over.
+4. Every **other Pi window** whose main session's model uses this pool does the same, once, by itself: within a few seconds when it is idle, otherwise after its current turn (never in the middle of one). It says `pool "fable" was reset in another Pi window; this session goes back to …`. A shared reset counter per pool (in `multiple-account-leases.json`) tells the windows; resets made before a window started are not replayed. Windows running an older version of this package do not follow: run the command there too.
 
 "First" is the lowest priority number among the logged-in accounts; change the order with `/pool priority`. If the first account is in fact still refused, the next request simply moves on again, as before.
 
@@ -170,18 +171,59 @@ The switch keeps the **same model** and the session's **thinking level**; only t
 
 ### Agents
 
-With [custom-pi-subagent-package](https://github.com/NguyenTheMinhDuc2305/pi-subagent-package), each agent has its own Pi SDK session (not a new terminal window). Its model selects a pool; account routing behaves like the main session, **without load balancing**:
+With [custom-pi-subagent-package](https://github.com/NguyenTheMinhDuc2305/pi-subagent-package), each agent has a persistent Pi SDK session. **Selection happens at `multiple-account:acquire`, once per new/resumed run—not per request and not merely at app startup.** Finished, aborted and quota-stopped runs release in the caller's `finally`; the next run reacquires, even in the same Pi process.
 
-1. A new agent takes the first ready, logged-in account by pool priority.
-2. Later runs keep its last account while it belongs to the pool, is logged in and is not cooling down — **even if the main session, another agent or another Pi window also uses it**.
-3. On an account-specific failure, try the next account in pool order, wrapping around and placing cooling accounts last, just like the main session. If the previous account was removed or logged out, choose by pool priority again. When all accounts are cooling, try the soonest-recovering one as a last resort.
-4. After A → B, subsequent requests and later agent calls stay on B. A recovering is NOT a reason to switch back. The last account is remembered across normal Pi restarts via the shared state file (not a hard pin that prevents failover).
+1. Keep the same model and its routed pool. Consider only logged-in pool members that are not cooling down for that model, that have a free project slot and whose usage is below the threshold (see [Project limits](#project-limits-usage-threshold-and-the-waiting-queue); without limits configured only the first condition applies).
+2. With project limits in the pool, an account the run's project already occupies comes first (it costs no new slot). Then: keep the previous account if free; otherwise choose the fewest live occupants (zero wins). Ties prefer the previous account, then the existing failover/priority order. Cache affinity is only a tie-breaker, never a reason to prefer a busier account; cache hits are not guaranteed.
+3. If every account is cooling (or none can take the project), the run is **not started**: the acquire answers with an error and a retry time (below). Earlier versions started a doomed run on the soonest-recovering account. Removed or logged-out accounts cannot be selected.
+4. Once acquired, the run stays sticky across requests, even if another account becomes free. Account-specific failures still use the existing sequential failover order. A duplicate acquire for an active session retains its selection; another process cannot steal it. Only after release does the next run reconsider occupancy.
 
-Several agents may therefore share one account. This avoids account changes just to redistribute work and improves the opportunity for prompt-cache reuse; cache hits are not guaranteed. The row reports automatic changes, e.g. `⇄ anthropic-account-2 → anthropic-account-3 (rate_limit (429))`. `/pool` still shows occupancy, but occupancy does not decide routing.
+Occupancy is a **lease proxy, not actual in-flight HTTP requests or quota utilization**. Main sessions hold their selected account even while idle; agents hold it for their run. Counts are global by account id, including accounts shared across pools, excluding the acquiring session itself and dead/stale occupants (heartbeat older than three minutes). Multiple agents can share an account when all are occupied. The last account is remembered across normal restarts.
 
-**Unresolved design — load balancing (logic not yet settled / chưa rõ logic):** how to balance account utilization against per-session cache reuse is not decided. Automatic spreading/free-account/least-used selection has been removed. Do not assume parallel agents get different accounts. Reintroducing balancing requires an explicit policy and tests; it is not part of the current behavior.
+**Main-session behavior is unchanged:** startup/resume keeps its selected model/account; no balancing on each prompt or model request. Manual switches and normal failover still apply. The row reports failover changes, e.g. `⇄ anthropic-account-2 → anthropic-account-3 (rate_limit (429))`.
 
-Other extensions can do the same through `pi.events` (`multiple-account:acquire`, `…:release`, `…:pool-of`, `…:switched`; see `extensions/index.ts`).
+Other extensions can do the same through `pi.events` (`multiple-account:acquire`, `…:release`, `…:pool-of`, `…:switched`; see `extensions/index.ts`). An acquire request is `{ model, sessionId, owner?, label?, project?, reply }`; `project` is the run's project directory (default: the Pi process's working directory). The choice-reason union remains `previous | priority | next | cooling`; priority/next describe tie order, after occupancy selection.
+
+#### Project limits, usage threshold and the waiting queue
+
+These apply **only when a run asks for an account** (a new or resumed agent run), never per request: a running agent keeps its account, and failover during a run works as before (it can therefore exceed a limit until the run ends).
+
+| Command | Effect |
+|---|---|
+| `/label-account anthropic-account-3 projects 2` | At most 2 projects' agent runs at a time on this account |
+| `/label-account anthropic-account-3 projects off` | No project limit (the default) |
+| `/label-account anthropic-account-3 threshold 90` | No **new** project while its cached usage is at or over 90% (default 85%) |
+| `/label-account anthropic-account-3 threshold off` / `default` | Never / back to 85% |
+| `/label-account anthropic-account-3` | Shows name, email, project limit and threshold |
+
+- **Project** = the run's project directory, absolute and normalized (case-insensitive on Windows). custom-pi-subagent-package sends its working directory. Several agents of one project on one account count as **one** project there. Only live agent-run leases count; idle main sessions do not. Counts are global per account, also when the account is in two pools (e.g. `fable` and `anthropic`).
+- **Usage threshold** (subscription logins only; API keys have no usage windows): when any usage window that applies to the model (5-hour, weekly, and the model's own weekly window such as "7d Opus" for Opus models) is at or over the threshold, the account takes no new project; a project already on it may keep using it. Usage comes from a shared cache, `multiple-account-usage.json`, refreshed in the background (entries older than 5 minutes, one refresher at a time across Pi windows, only while a window runs agents; `/usage` also fills it). An acquire never waits for it: usage older than 15 minutes, or not readable, counts as unknown and never blocks. No token is ever stored or logged.
+- **Queue**: when no account of the pool can take the project (project limits, threshold, or every account cooling), the run is refused before it starts, and the project waits in a first-in-first-out queue of that pool (shared by every Pi window). Asking again keeps its place. When a slot frees, the oldest waiting project gets it: a newer project is refused while an older one needs the free slots. A project already holding a slot in the pool is never held back by the queue. A waiting project that stops asking (2 minutes past its retry time) or whose Pi process ended is dropped. Without project limits the queue never delays a run once an account is ready.
+
+The refusal (the subagent run fails before any model request) has a stable form, which custom-competition-package reads:
+
+```text
+no account available yet in pool "<pool>" (<reason>); not started, retry in <N>s
+```
+
+```text
+no account available yet in pool "anthropic" (project limit reached; queue position 2); not started, retry in 30s
+no account available yet in pool "fable" (all accounts cooling until 14:05); not started, retry in 900s
+no account available yet in pool "anthropic" (free slots kept for 1 older waiting project; queue position 2); not started, retry in 30s
+no account available yet in pool "anthropic" (usage 5h session 91% at or over 85%; queue position 1); not started, retry in 30s
+```
+
+The acquire reply is `{ pooled: true, pool, error, wait: { kind: "limit" | "queue" | "cooling", retryAfterSec, position? } }`. `retryAfterSec` is 30 while projects wait for a slot (sooner if a cooldown ends first), or the time until the first cooldown ends when every account is cooling (5 seconds to 15 minutes). The time is local (`HH:MM`; with the date when it is not today).
+
+`/pool` shows per account `projects 1/2` (in use / limit), `usage 5h session 91% ≥ 85%: no new project` when the threshold applies, a configured threshold, and the waiting projects of each pool; `/switch-account list` shows the configured limits.
+
+#### Lease locking and crash recovery
+
+Selection plus reservation and every lease mutation (hold, heartbeat, release, reset) use the same exclusive local-filesystem lock, `multiple-account-leases.json.lock`, around a fresh read and atomic replacement. Contention waits at most two seconds, then fails closed: no unlocked reservation or unpooled fallback. PID plus reservation-generation tokens prevent an old process from heartbeating or releasing a replacement lease. A failed release immediately marks the run locally inactive and clears its routing sticky. Its generation-specific pending release is excluded from heartbeats and retried on the heartbeat timer (even with no active runs), or before reacquiring that session. Until reconciliation succeeds, reacquisition fails closed. Retrying never deletes another owner's replacement lease or changes its affinity. Release/heartbeat errors are reported without crashing. Cooldown files remain advisory/unlocked.
+
+The lock's `owner.json` records host, PID and a unique ownership token. **Locks are never stolen by age**, even for an apparently dead PID (PID reuse and paused processes make this unsafe). A crash may leave an orphan lock, including an empty/partially written lock directory. On a lock-busy error, inspect ownership, stop **all Pi processes using that agent directory**, then remove only `multiple-account-leases.json.lock` and restart. Do not delete it while any writer may still run. Use a local filesystem, not a cross-machine shared directory, and restart old package instances too: older versions do not participate in this lock. Releasing the lock retries briefly when Windows reports the folder busy (`EPERM`, `EBUSY`, `ENOTEMPTY`); a lock whose `owner.json` could not be written is removed at once. An error while changing the state is always the one reported; if only the release fails after the state was saved, the error says so. Lease and lock errors in the main session (holding its account at start, on a model change, after an automatic switch) are shown as warnings and never fail a request or the session start.
+
+The same session file open in two Pi windows shares one session id: the main-session lease then belongs to the window that selected a model last (it is taken over, never an error); it is one occupant either way. Agent leases of another live process are never taken over.
 
 ### Web search
 
@@ -203,6 +245,7 @@ Anthropic's web search (server tool of the Messages API), for the model to call:
 | `/label-account anthropic name Duc Nguyen` | Only the name |
 | `/label-account anthropic email me@example.com` | Only the email |
 | `/label-account anthropic-account-2 clear` | Forget both |
+| `/label-account anthropic-account-2 projects <n\|off>` / `threshold <percent\|off\|default>` | Project limit and usage threshold for agent runs (see [Project limits](#project-limits-usage-threshold-and-the-waiting-queue)) |
 
 The name and email appear in `/login` (`Anthropic (account 2 · Work · me@company.com)`), `/switch-account`, `/usage`, `/pool` and the switch messages. You type them yourself: the package does not read them from the provider, so check the email on the sign-in page when you log in. Logging the **same** Claude account into two slots can make the provider revoke the older slot's token (`401 … has been revoked`).
 
@@ -241,7 +284,7 @@ From a shell: `pi -p "/usage"`.
 - Each extra account is its own Pi provider, cloned from the built-in one: own `/login` entry, own token in `auth.json`, own token refresh (all handled by Pi), and the same models under its own id (`anthropic-account-2/claude-opus-…`).
 - The request step of every account (account 1 included) goes through the model's pool. Events are held back until the first content arrives, so a refused attempt is replaced by the next account without the session seeing it. Only the request step is replaced; models, logins and everything else stay Pi's.
 - The session follows: once the run is over, the package selects the same model on the new account (`pi.setModel`), which Pi records in the session.
-- Shared state, next to the settings: `multiple-account-cooldowns.json` (cooldowns) and `multiple-account-leases.json` (which session or agent uses which account; entries of closed or crashed Pi processes are ignored).
+- Shared state, next to the settings: `multiple-account-cooldowns.json` (cooldowns), `multiple-account-leases.json` (which session or agent uses which account and for which project, the projects waiting for an account, the `/pool reset` counter per pool; entries of closed or crashed Pi processes are ignored) and `multiple-account-usage.json` (cached usage windows of subscription logins, with timestamps; no tokens). Leases, the queue and the usage cache are changed under a lock (`<file>.lock`), so two Pi windows cannot overwrite each other's changes.
 - Because the provider changes, Pi does not resend the previous account's thinking blocks, and the prompt cache starts again on the new account.
 - An API-key account uses only its own stored key, never `ANTHROPIC_API_KEY` from the environment.
 
@@ -253,7 +296,8 @@ From a shell: `pi -p "/usage"`.
 {
   "accounts": {
     "anthropic":           { "name": "Personal", "email": "me@example.com" },
-    "anthropic-account-2": { "name": "Work",     "email": "me@company.com" }
+    "anthropic-account-2": { "name": "Work",     "email": "me@company.com" },
+    "anthropic-account-3": { "name": "Console",  "maxProjects": 2, "usageThreshold": 90 }
   },
   "families": ["anthropic", "openai-codex"],
   "pools": {
@@ -268,7 +312,7 @@ From a shell: `pi -p "/usage"`.
 
 Every key is optional; the `/pool` and `/label-account` commands write this file for you.
 
-- `accounts`: name and email of each account. (The 0.1 `"labels"` entries are still read, as names.)
+- `accounts`: name and email of each account. (The 0.1 `"labels"` entries are still read, as names.) `maxProjects` (whole number ≥ 1; absent = no limit) and `usageThreshold` (percent 1–100 or `"off"`; absent = 85) apply when an agent run asks for an account; invalid values are ignored.
 - `families`: built-in providers that get extra accounts (default: `anthropic`, `openai-codex`).
 - `pools`: pools you have edited. A pool not listed follows the logins. `default: true` takes every model of its provider that no other pool lists in `models`.
 - `tools`: `anthropic_web_search` and `codex_web_search` → each tool's pool and model, or `false` (off). Anthropic supports `maxSearches`; Codex accepts the setting but its endpoint does not enforce it.
@@ -282,7 +326,8 @@ Every key is optional; the `/pool` and `/label-account` commands write this file
 | `401 … has been revoked` on an account | The same subscription was logged into two slots, or the login expired: `/login` → that account's entry again, with the right account |
 | `/switch-account` is refused | Pi is working on a turn: wait, or press Esc first |
 | `Your credit balance is too low to access the Anthropic API` | That API key has no credit: the account cools down for an hour and requests go to the next account of the pool. If it was the only one, the request fails with "usable again in 1h00m". After topping it up: `/pool reset <pool>` (or `/pool clear <account>`) |
-| An account works again (topped up, limit over) but the session and the agents stay on the account they moved to | That is how it works (no automatic return). `/pool reset <pool>` puts them back on the pool's first account |
+| An account works again but the session/active agent stays on its current account | No per-request rebalance. Main sessions stay put; agents reconsider occupancy on their next run. `/pool reset <pool>` restores priority preference, subject to agent occupancy |
+| An agent run fails with `no account available yet in pool "…" (…); not started, retry in Ns` | No account of the pool could take the run's project (project limit, usage threshold, or every account cooling). Nothing was sent to the provider. Ask again after the given time (custom-competition-package does this by itself); `/pool` shows limits, usage and the waiting projects. Raise or remove a limit with `/label-account <account> projects <n\|off>` |
 | Every request fails with "quota exceeded … on every account of pool" | All accounts of the pool are cooling down: `/pool` shows until when; `/pool clear` forgets cooldowns (it cannot reset the provider's limit) |
 | A session moved to an API key and you did not want per-token billing | `/pool remove anthropic <api-key-account>` takes it out of the chat pool |
 | `pi -p "/pool"` in Git Bash says something about `C:/Program Files/Git/pool` | Git Bash rewrites arguments starting with `/`. Use PowerShell, or type `//pool` |
@@ -296,6 +341,10 @@ Every key is optional; the `/pool` and `/label-account` commands write this file
 - The interactive menus (`/switch-account`, `/label-account` without arguments) have not been tested in an automated way (they need the TUI); the command paths with arguments are covered by `npm run e2e`.
 - `/usage` relies on the providers' own usage endpoints; if a provider changes them, the affected account shows an error instead of numbers.
 - Two Pi windows recording a cooldown at the same instant can lose one of the two writes; the next refused request records it again.
+- Pi processes running an older version of this package do not take part in project limits, the queue, the usage cache or `/pool reset` following, and they rewrite `multiple-account-leases.json` without the queue and reset counters (queued projects then simply ask again and are queued anew). Update every Pi window together.
+- Project limits and the threshold are checked when a run starts. A run that fails over to another account during its run counts there from then on, even if that exceeds the limit. The queue is per pool: an account shared by two pools gives its free slot to whichever pool's oldest project asks first.
+- The usage threshold is as fresh as the cache (refreshed at most every 5 minutes, only while agents run); a run can start on an account that crossed the threshold since. Unknown usage never blocks.
+- Which usage window applies to which model is inferred from the window's name ("7d Opus" → Opus models); other windows apply to every model.
 - Known issue: after a 429 from Anthropic, the cooldown uses the fallback (5 minutes) instead of the provider's `Retry-After`; the e2e check `account 2 cooling ~2 minutes` fails for this reason. Switching itself is not affected.
 - Rotating several subscription accounts may break a provider's terms of service; check them yourself.
 
@@ -323,7 +372,10 @@ src/pick.ts           which account: failover order, agents' choice, next/prev  
 src/router.ts         one request through a pool: hidden retries, cooldowns            (pure; upstream injected)
 src/classify.ts       which errors move to the next account                             (pure)
 src/cooldown.ts       cooldowns                                                         (pure; store injected)
-src/leases.ts         who uses which account                                            (pure; store injected)
+src/leases.ts         who uses which account, waiting projects, reset counters          (pure; store injected)
+src/allocate.ts       agent-run allocation: project limits, threshold, queue, refusal   (pure)
+src/usage-cache.ts    shared usage cache, threshold check, full-window reset times     (pure; store injected)
+src/reset-follow.ts   following a /pool reset of another window                         (pure)
 src/state-file.ts     shared JSON state files
 src/search/           anthropic_web_search and codex_web_search
 src/switch.ts         which account an argument means, names/emails                    (pure)

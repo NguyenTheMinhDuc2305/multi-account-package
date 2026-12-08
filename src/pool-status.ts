@@ -1,4 +1,5 @@
 /** Text of `/pool` (status). Pure formatting. */
+import { clock, type QueueEntry } from "./allocate.ts";
 import type { CooldownEntry } from "./cooldown.ts";
 import { type LeaseHolder } from "./leases.ts";
 import { type CredentialKind, type PoolsResult, type ResolvedPool, SEARCH_TOOL, CODEX_SEARCH_TOOL, searchSpecs } from "./pools.ts";
@@ -19,6 +20,10 @@ export interface StatusInput {
 	mainKey?: string;
 	pid: number;
 	now?: number;
+	/** More facts of an account: project limit and projects in use, usage threshold. */
+	accountFacts?(account: string): string[];
+	/** Projects waiting for an account (every pool). */
+	waiting?: readonly QueueEntry[];
 }
 
 function who(holder: LeaseHolder, input: StatusInput): string {
@@ -65,7 +70,12 @@ export function formatPoolStatus(input: StatusInput): string {
 			if (cooling) facts.push(`cooling ${formatDuration(cooling.until - now)} (${cooling.reason}${cooling.model === "*" ? "" : `, ${cooling.model}`})`);
 			const users = input.holders.filter((h) => h.lease.account === m.account).map((h) => who(h, input));
 			if (users.length > 0) facts.push(users.join(", "));
+			if (!pool.isSearch) facts.push(...(input.accountFacts?.(m.account) ?? []));
 			lines.push(`  ${String(m.priority).padStart(2)}. ${input.describe(m.account).padEnd(width)}  ${facts.join(" \u00b7 ")}`);
+		}
+		const waiting = (input.waiting ?? []).filter((q) => q.pool === pool.name);
+		if (waiting.length > 0) {
+			lines.push(`  waiting for an account (oldest first): ${waiting.map((q, i) => `${i + 1}. ${q.project} (since ${clock(q.enqueuedAt, now)})`).join(", ")}`);
 		}
 	}
 	if (result.value.searchOff) lines.push("", `${SEARCH_TOOL}: off (/pool tool ${SEARCH_TOOL} on)`);

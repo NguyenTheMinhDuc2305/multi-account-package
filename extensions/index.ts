@@ -16,9 +16,12 @@
  * Search:  the anthropic_web_search tool, on Anthropic API-key accounts only (pool "anthropic-search").
  * Agents:  other extensions (custom-pi-subagent-package) get an account per agent run through pi.events:
  *          "multiple-account:acquire" / "…:release" / "…:pool-of"; "…:switched" reports a change.
- *          Agents keep their last account, even when shared; failover follows pool order.
- * Config:  <Pi config dir>/multiple-account.json (names, families, pools — all optional)
- * State:   multiple-account-cooldowns.json, multiple-account-leases.json (shared by every Pi window)
+ *          New/resumed runs prefer least occupancy (previous account on ties); requests stay sticky.
+ *          Per-account project limits and a usage threshold apply at acquire; when no account can
+ *          take the project, the run is refused (not started) and the project waits in a FIFO.
+ * Config:  <Pi config dir>/multiple-account.json (names, families, pools, limits — all optional)
+ * State:   multiple-account-cooldowns.json, multiple-account-leases.json (leases, waiting projects,
+ *          reset generations), multiple-account-usage.json (cached plan usage) — shared by every Pi window
  */
 import type { Api, AssistantMessageEventStream, Model, Provider, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
@@ -26,12 +29,15 @@ import { type ExtensionAPI, type ExtensionContext, getAgentDir, type ModelRegist
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { createAccountProvider } from "../src/accounts.ts";
-import { type AccountNote, readSettings, type Settings, writeSettings } from "../src/config.ts";
-import { CooldownTracker } from "../src/cooldown.ts";
+import { clock, DEFAULT_USAGE_THRESHOLD, normalizeProject, type UsageBlock } from "../src/allocate.ts";
+import { type AccountNote, hasNote, readSettings, type Settings, writeSettings } from "../src/config.ts";
+import { ANY_MODEL, CooldownTracker } from "../src/cooldown.ts";
 import { type FamilyView, formatList } from "../src/format.ts";
 import { isEmail, LABEL_USAGE, parseLabelArgs, resolveLabelAccount } from "../src/label.ts";
-import { emptyLeases, HEARTBEAT_MS, LeaseBook, type LeaseState } from "../src/leases.ts";
-import { type AccountState, chooseAccount, failoverOrder, stepAccount } from "../src/pick.ts";
+import { emptyLeases, HEARTBEAT_MS, LeaseBook, type LeaseState, parseLeaseState } from "../src/leases.ts";
+import { followResets } from "../src/reset-follow.ts";
+import { emptyUsageCache, fullWindowReset, parseUsageCache, UsageCache, type UsageCacheState, usageBlock, USAGE_STALE_MS, windowApplies } from "../src/usage-cache.ts";
+import { type AccountState, failoverOrder, stepAccount } from "../src/pick.ts";
 import { applyPoolEdit, EDIT_COMMANDS, EDIT_USAGE, EditError, type EditEnv } from "../src/pool-edit.ts";
 import { formatPoolStatus } from "../src/pool-status.ts";
 import { completePools, type CredentialKind, type Logins, type PoolsResult, resolvePools, routeOf, SEARCH_FAMILY, SEARCH_TOOL, CODEX_SEARCH_TOOL, searchSpecs, availableSearchTools } from "../src/pools.ts";
@@ -105,19 +111,43 @@ export default function multipleAccount(pi: ExtensionAPI) {
 	let poll: ReturnType<typeof setInterval> | undefined;
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 
+	/** Run bookkeeping that must never break its caller (a served request, session start): report failures. */
+	const safely = (what: string, fn: () => void): void => {
+		try {
+			fn();
+		} catch (error) {
+			try {
+				notify?.(`${PREFIX}: ${what} failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+			} catch {
+				// UI gone
+			}
+		}
+	};
+
 	// ---- shared state: cooldowns and who uses which account -------------------------------------
 
 	const cooldowns = new CooldownTracker({ store: cooldownStore(join(agentDir, "multiple-account-cooldowns.json")) });
 	const leases = new LeaseBook({
 		store: new JsonFileStore<LeaseState>(join(agentDir, "multiple-account-leases.json"), {
 			version: 1,
+			locked: true,
 			empty: emptyLeases,
-			parse: (raw) =>
-				raw.leases && typeof raw.leases === "object" && raw.last && typeof raw.last === "object"
-					? { leases: raw.leases as LeaseState["leases"], last: raw.last as LeaseState["last"] }
-					: undefined,
+			parse: parseLeaseState,
 		}),
 	});
+	const usageCache = new UsageCache({
+		store: new JsonFileStore<UsageCacheState>(join(agentDir, "multiple-account-usage.json"), {
+			version: 1,
+			locked: true,
+			empty: emptyUsageCache,
+			parse: parseUsageCache,
+		}),
+	});
+	/** /pool reset generations this window has followed (from its start; see reset-follow.ts). */
+	let seenResets: Record<string, number> | undefined;
+	/** The main session's context, to follow a /pool reset of another window while idle. */
+	let followCtx: ExtensionContext | undefined;
+	let following = false;
 	/** Lease keys (session ids) this process holds. */
 	const mine = new Set<string>();
 	/** Agent session id → owner key its last account is remembered under. */
@@ -193,19 +223,37 @@ export default function multipleAccount(pi: ExtensionAPI) {
 	// ---- requests through the pools --------------------------------------------------------------
 
 	/** Report a request that moved from `start` to `account`, and make the session follow. */
-	const switched = (sessionId: string | undefined, requested: string, start: string, account: string, modelId: string, failures: readonly Failure[]) => {
-		const reason = failures.find((f) => f.account === start)?.reason ?? cooldowns.get(start, modelId)?.reason ?? "unavailable";
+	const switched = (
+		sessionId: string | undefined,
+		requested: string,
+		start: string,
+		account: string,
+		modelId: string,
+		failures: readonly Failure[],
+		poolName?: string,
+	) => {
+		const reason =
+			failures.find((f) => f.account === start)?.reason ??
+			cooldowns.get(start, modelId)?.reason ??
+			(poolName ? `not in pool "${poolName}"` : "unavailable");
 		if (sessionId) stickies.set(sessionId, { from: requested, to: account });
 		const billed = kinds.get(account) === "api_key" ? " \u00b7 API key, billed per token" : "";
 		const text = `${PREFIX}: ${describe(start)} \u2192 ${describe(account)} (${reason})${billed}`;
-		const lease = sessionId ? leases.get(sessionId) : undefined;
+		// Runs inside the router's commit of a request that is already being served: bookkeeping
+		// failures (lease lock busy, unreadable state) are reported, never thrown into the request.
+		let lease: ReturnType<typeof leases.get>;
+		try {
+			lease = sessionId ? leases.get(sessionId) : undefined;
+		} catch {
+			lease = undefined;
+		}
 		if (sessionId && sessionId === mainSessionId) {
 			pendingMain = { to: account };
 			holdMain(account);
 			notify?.(`${text}. This session now uses ${account}.`, "warning");
 		} else if (sessionId && lease?.kind === "agent" && mine.has(sessionId)) {
-			leases.hold(sessionId, { account, kind: "agent", label: lease.label, pid: process.pid });
-			pi.events.emit(EVENTS.switched, { sessionId, from: start, to: account, reason, model: `${account}/${modelId}` });
+			safely("recording the agent's new account", () => leases.hold(sessionId, { account, kind: "agent", label: lease!.label, pid: process.pid }));
+			safely("reporting the account change", () => pi.events.emit(EVENTS.switched, { sessionId, from: start, to: account, reason, model: `${account}/${modelId}` }));
 		} else {
 			notify?.(`${text} for one request`, "info");
 		}
@@ -264,13 +312,13 @@ export default function multipleAccount(pi: ExtensionAPI) {
 			};
 
 			return routeRequest(
-				{ cooldowns, policy: resolved, open },
+				{ cooldowns, policy: resolved, open, onCooldown: exactCooldown },
 				{
 					pool: pool.name,
 					modelKey: model.id,
 					order,
 					onCommit: (account, failures) => {
-						if (account !== start) switched(sessionId, requested, start, account, model.id, failures);
+						if (account !== start) switched(sessionId, requested, start, account, model.id, failures, pool.name);
 					},
 				},
 				model,
@@ -340,14 +388,19 @@ export default function multipleAccount(pi: ExtensionAPI) {
 
 	// ---- the main session's account --------------------------------------------------------------
 
+	/**
+	 * The main session's lease (occupancy only: it never blocks or reserves). Never throws: it runs
+	 * in session_start (which must still set up the timers), model_select and the router's commit.
+	 */
 	const holdMain = (provider: string | undefined) => {
 		if (!mainSessionId) return;
+		const id = mainSessionId;
 		if (provider && familyOf(provider, families)) {
-			leases.hold(mainSessionId, { account: provider, kind: "main", label: "main session", pid: process.pid });
-			mine.add(mainSessionId);
+			mine.add(id); // released on shutdown; a failed write is retried by the next hold (model change, switch)
+			safely("recording this session's account", () => leases.hold(id, { account: provider, kind: "main", label: "main session", pid: process.pid }));
 		} else {
-			leases.release(mainSessionId);
-			mine.delete(mainSessionId);
+			mine.delete(id);
+			safely("releasing this session's account", () => leases.release(id));
 		}
 	};
 
@@ -412,12 +465,26 @@ export default function multipleAccount(pi: ExtensionAPI) {
 		}
 		if (warnings.length > 0) notify(`${PREFIX}: ${warnings.join("; ")}`, "warning");
 
+		followCtx = ctx;
+		try {
+			seenResets = leases.resets(); // resets made before this window started are not replayed
+		} catch {
+			seenResets = {};
+		}
+
 		if (!poll) {
-			poll = setInterval(refresh, LOGIN_POLL_MS);
+			poll = setInterval(() => {
+				refresh();
+				void followReset();
+			}, LOGIN_POLL_MS);
 			poll.unref?.();
 		}
 		if (!heartbeat) {
-			heartbeat = setInterval(() => leases.touch([...mine]), HEARTBEAT_MS);
+			heartbeat = setInterval(() => {
+				try { leases.touch([...mine]); }
+				catch (error) { notify?.(`${PREFIX}: ${errorText(error)}`, "error"); }
+				if (agentOwners.size > 0) refreshUsageSoon(); // only while this window runs agents
+			}, HEARTBEAT_MS);
 			heartbeat.unref?.();
 		}
 	});
@@ -429,17 +496,34 @@ export default function multipleAccount(pi: ExtensionAPI) {
 	// new account (a model change in the middle of a run is avoided on purpose).
 	pi.on("agent_end", async (_event, ctx) => {
 		await applyPending(ctx);
+		await followReset();
 	});
-	pi.on("input", () => {
+	pi.on("agent_settled", async () => {
+		await followReset();
+	});
+	pi.on("input", async () => {
 		refresh();
+		await followReset(); // before the prompt runs: it then uses the pool's first account
 		return undefined;
 	});
+	const releaseLocal = (sessionId: string) => {
+		try {
+			leases.release(sessionId, agentOwners.get(sessionId));
+		} catch (error) {
+			// LeaseBook retains a generation-safe pending release for heartbeat/acquire to retry.
+			notify?.(`${PREFIX}: ${errorText(error)}`, "error");
+		} finally {
+			mine.delete(sessionId);
+			agentOwners.delete(sessionId);
+			stickies.delete(sessionId);
+		}
+	};
 	pi.on("session_shutdown", () => {
 		if (poll) clearInterval(poll);
 		if (heartbeat) clearInterval(heartbeat);
 		poll = heartbeat = undefined;
-		for (const key of mine) leases.release(key, agentOwners.get(key));
-		mine.clear();
+		followCtx = undefined;
+		for (const key of mine) releaseLocal(key);
 	});
 
 	// ---- accounts for agents (custom-pi-subagent-package) -----------------------------------------------
@@ -461,7 +545,7 @@ export default function multipleAccount(pi: ExtensionAPI) {
 			: { pooled: false as const, family };
 	};
 
-	type AcquireRequest = { model?: unknown; sessionId?: unknown; owner?: unknown; label?: unknown; reply?: (result: unknown) => void };
+	type AcquireRequest = { model?: unknown; sessionId?: unknown; owner?: unknown; label?: unknown; project?: unknown; reply?: (result: unknown) => void };
 	const acquire = (req: AcquireRequest) => {
 		refresh();
 		const parts = splitRef(req.model);
@@ -470,10 +554,26 @@ export default function multipleAccount(pi: ExtensionAPI) {
 		const sessionId = req.sessionId;
 		const owner = typeof req.owner === "string" ? req.owner : sessionId;
 		const pool = pools.ok ? pools.value.pools.get(where.pool) : undefined;
-		stickies.delete(sessionId);
-		const choice = pool && chooseAccount(pool.members, leases.last(owner), accountState(parts.modelId, sessionId));
+		const project = normalizeProject(typeof req.project === "string" ? req.project : undefined);
+		// Usage threshold from the shared cache (never a network request here).
+		const now = Date.now();
+		const blocks = new Map<string, UsageBlock | undefined>(
+			(pool?.members ?? []).map((m) => [m.account, blockOf(m.account, parts.modelId, now)]),
+		);
+		// Selection and reservation share one cross-process lock. Request routing never rebalances.
+		const choice = pool && leases.acquire(sessionId, owner, pool.members, accountState(parts.modelId),
+			typeof req.label === "string" ? req.label : "agent", process.pid, {
+				pool: pool.name,
+				model: parts.modelId,
+				project,
+				maxProjects: (account) => settings.accounts[account]?.maxProjects,
+				usageBlock: (account) => blocks.get(account),
+			});
+		refreshUsageSoon();
 		if (!choice) return { ...where, error: `pool "${where.pool}" has no logged-in account; log one in with /login or add one with /pool add ${where.pool} <account>` };
-		leases.hold(sessionId, { account: choice.account, kind: "agent", label: typeof req.label === "string" ? req.label : "agent", pid: process.pid });
+		// Not started: the caller must not run the agent (custom-competition-package waits and asks again).
+		if (choice.wait) return { ...where, error: choice.error, wait: choice.wait };
+		if (!mine.has(sessionId)) stickies.delete(sessionId);
 		mine.add(sessionId);
 		agentOwners.set(sessionId, owner);
 		return { ...where, account: choice.account, model: `${choice.account}/${parts.modelId}`, reason: choice.reason, apiKey: kinds.get(choice.account) === "api_key" };
@@ -485,21 +585,123 @@ export default function multipleAccount(pi: ExtensionAPI) {
 		try {
 			req.reply(acquire(req));
 		} catch (error) {
-			req.reply({ pooled: false, error: errorText(error) });
+			// The subagent caller checks `pooled` before `error`: do not silently bypass a failed reservation.
+			req.reply({ ...poolOf(req.model), error: errorText(error) });
 		}
 	});
 	pi.events.on(EVENTS.release, (data) => {
 		const sessionId = (data as { sessionId?: unknown })?.sessionId;
 		if (typeof sessionId !== "string") return;
-		leases.release(sessionId, agentOwners.get(sessionId));
-		mine.delete(sessionId);
-		agentOwners.delete(sessionId);
-		stickies.delete(sessionId);
+		releaseLocal(sessionId);
 	});
 	pi.events.on(EVENTS.poolOf, (data) => {
 		const req = data as { model?: unknown; reply?: (result: unknown) => void };
 		if (typeof req?.reply === "function") req.reply(poolOf(req.model));
 	});
+
+	// ---- plan usage: shared cache, threshold, exact cooldowns ------------------------------------
+
+	/** Usage of one account for the cache (never logged; the token only goes to its provider). */
+	const fetchAccountUsage = async (account: string): Promise<UsageReport> => {
+		const reg = registry;
+		const family = familyOf(account, families);
+		if (!reg || !family) return { status: "error", error: "not ready", relogin: false };
+		if (kinds.get(account) === "api_key") return { status: "api_key" };
+		const resolved = await reg.getProviderAuth(account);
+		const token = resolved?.auth.apiKey;
+		if (!token) return { status: "error", error: "not logged in", relogin: true };
+		const baseUrl = resolved?.auth.baseUrl ?? reg.getProvider(account)?.baseUrl;
+		return fetchUsage(fetch, { family, token, ...(baseUrl ? { baseUrl } : {}) });
+	};
+
+	/** Logged-in subscription accounts of the chat pools: the ones a threshold applies to. */
+	const usageAccounts = () =>
+		[...loggedIn].filter(
+			(a) => kinds.get(a) === "oauth" && pools.ok && [...pools.value.pools.values()].some((p) => !p.isSearch && p.members.some((m) => m.account === a)),
+		);
+
+	/** Refresh stale cache entries in the background (never blocks the caller). */
+	const refreshUsageSoon = () => {
+		if (!registry) return;
+		const timer = setTimeout(() => void usageCache.refresh(usageAccounts(), fetchAccountUsage), 0);
+		timer.unref?.();
+	};
+
+	const blockOf = (account: string, modelId: string | undefined, now: number): UsageBlock | undefined => {
+		if (kinds.get(account) !== "oauth") return undefined; // API keys have no windows
+		try {
+			return usageBlock(usageCache.get(account), modelId, settings.accounts[account]?.usageThreshold, now);
+		} catch {
+			return undefined; // unreadable cache = unknown = not blocking
+		}
+	};
+
+	/**
+	 * A subscription account refused for a limit: ask its usage (async) and, when a window is full,
+	 * let the cooldown last until that window resets (the latest of the full ones).
+	 */
+	const exactCooldown = (account: string, key: string, verdict: { kind: string }) => {
+		if (verdict.kind !== "rate_limit" || kinds.get(account) !== "oauth") return;
+		void (async () => {
+			try {
+				const cached = usageCache.get(account);
+				let windows = cached?.status === "ok" && Date.now() - cached.at < 30_000 ? cached.windows : undefined;
+				if (!windows) {
+					const report = await fetchAccountUsage(account);
+					try {
+						usageCache.put(account, report);
+					} catch {
+						// cache busy: the cooldown still gets its end
+					}
+					if (report.status !== "ok") return; // unavailable: keep the cooldown as it is
+					windows = report.windows;
+				}
+				const now = Date.now();
+				const full = fullWindowReset(windows ?? [], key === ANY_MODEL ? undefined : key, now);
+				if (!full) return;
+				cooldowns.setUntil(account, key, full.until, (old) => `${old.split(" \u00b7 ")[0]} \u00b7 ${full.label} full until ${clock(full.until, now)}`);
+			} catch {
+				// advisory: the existing cooldown stays
+			}
+		})();
+	};
+
+	// ---- /pool reset in other windows ------------------------------------------------------------
+
+	/** Follow a /pool reset of another Pi window once, while idle (see reset-follow.ts). */
+	const followReset = async (): Promise<void> => {
+		const ctx = followCtx;
+		if (!ctx || !seenResets || following || !pools.ok) return;
+		let model: Model<Api> | undefined;
+		let idle: boolean;
+		let current: Record<string, number>;
+		try {
+			model = ctx.model;
+			idle = ctx.isIdle();
+			current = leases.resets();
+		} catch {
+			return; // stale context or unreadable state: try again on the next check
+		}
+		const family = model ? familyOf(model.provider, families) : undefined;
+		const mainPool = model && family ? routeOf(pools.value, family, model.id)?.name : undefined;
+		const { actions, seen } = followResets(seenResets, current, mainPool, idle);
+		seenResets = seen;
+		for (const action of actions) {
+			if (action.action !== "switch" || !model) continue;
+			const first = pools.value.pools.get(action.pool)?.members.map((m) => m.account).find((a) => loggedIn.has(a));
+			if (!first || model.provider === first) continue;
+			following = true;
+			try {
+				pendingMain = undefined;
+				say(ctx, `${PREFIX}: pool "${action.pool}" was reset in another Pi window; this session goes back to ${describe(first)}`);
+				await switchTo(ctx, first);
+			} catch (error) {
+				notify?.(`${PREFIX}: ${errorText(error)}`, "error");
+			} finally {
+				following = false;
+			}
+		}
+	};
 
 	// ---- search tools shared with the in-process subagent sessions -------------------------------
 
@@ -542,14 +744,26 @@ export default function multipleAccount(pi: ExtensionAPI) {
 	const knownAccounts = (): AccountInfo[] =>
 		accountInfos([...new Set([...loggedIn, ...Object.keys(settings.accounts)])], families, settings.accounts);
 
+	/** "projects ≤ 2 · threshold 90%" (only what is set; the threshold default is not repeated). */
+	const limitText = (id: string): string => {
+		const note = settings.accounts[id];
+		const parts: string[] = [];
+		if (note?.maxProjects !== undefined) parts.push(`projects ≤ ${note.maxProjects}`);
+		if (note?.usageThreshold !== undefined) parts.push(note.usageThreshold === "off" ? "threshold off" : `threshold ${note.usageThreshold}%`);
+		return parts.join(" \u00b7 ");
+	};
+
 	const listText = (ctx: ExtensionContext): string => {
 		const views: FamilyView[] = families.map((family) => {
 			const { spare } = familySlots(family);
+			const accounts = loggedInOf(family);
+			const details = Object.fromEntries(accounts.map((a) => [a.id, limitText(a.id)]).filter(([, text]) => text));
 			return {
 				family,
 				name: builtins.get(family)?.name ?? family,
-				loggedIn: loggedInOf(family),
+				loggedIn: accounts,
 				...(spare ? { nextLogin: loginName(spare) } : {}),
+				...(Object.keys(details).length > 0 ? { details } : {}),
 			};
 		});
 		return formatList(views, ctx.model?.provider);
@@ -559,24 +773,33 @@ export default function multipleAccount(pi: ExtensionAPI) {
 
 	// ---- names and emails ----------------------------------------------------------------------
 
+	type NoteChange = { name?: string | null; email?: string | null; maxProjects?: number | null; usageThreshold?: number | "off" | null };
+
 	/** Change an account's note; `null` clears a field. Returns the confirmation. */
-	const setNote = (id: string, change: { name?: string | null; email?: string | null }): string => {
+	const setNote = (id: string, change: NoteChange): string => {
 		loadSettings(); // pick up edits made outside this process
 		if (settingsError) throw new Error(`fix ${settingsPath} first: ${settingsError}`);
 		const note: AccountNote = { ...settings.accounts[id] };
-		if (change.name !== undefined) {
-			if (change.name) note.name = change.name;
-			else delete note.name;
+		for (const field of ["name", "email", "maxProjects", "usageThreshold"] as const) {
+			const value = change[field];
+			if (value === undefined) continue;
+			if (value === null || value === "") delete note[field];
+			else (note as Record<string, unknown>)[field] = value;
 		}
-		if (change.email !== undefined) {
-			if (change.email) note.email = change.email;
-			else delete note.email;
-		}
-		if (note.name || note.email) settings.accounts[id] = note;
+		if (hasNote(note)) settings.accounts[id] = note;
 		else delete settings.accounts[id];
 		writeSettings(settingsPath, settings);
 		settingsStamp = stampOf(); // our own write is not an outside change
 		apply(); // renames the /login entry
+		if (change.maxProjects !== undefined) {
+			return note.maxProjects === undefined
+				? `${PREFIX}: ${id} has no project limit`
+				: `${PREFIX}: ${id} takes agent runs of at most ${note.maxProjects} project${note.maxProjects === 1 ? "" : "s"} at a time (applied when a run starts; more wait in a queue)`;
+		}
+		if (change.usageThreshold !== undefined) {
+			if (note.usageThreshold === "off") return `${PREFIX}: ${id}: usage threshold off (its usage never keeps a new project away)`;
+			return `${PREFIX}: ${id} takes no new project at ${note.usageThreshold ?? DEFAULT_USAGE_THRESHOLD}% usage or more${note.usageThreshold === undefined ? " (default)" : ""}${kinds.get(id) === "api_key" ? "; note: it is an API key, which has no usage windows, so this does not apply" : ""}`;
+		}
 		const now = noteText(note);
 		return now ? `${PREFIX}: ${id} is now "${now}"` : `${PREFIX}: name and email of ${id} cleared`;
 	};
@@ -624,7 +847,23 @@ export default function multipleAccount(pi: ExtensionAPI) {
 		}
 		if (parsed.kind === "show") {
 			const note = noteText(settings.accounts[target.id] ?? {});
-			say(ctx, `${PREFIX}: ${target.id} ${note ? `is "${note}"` : "has no name or email yet"}\n${LABEL_USAGE}`);
+			const limits = settings.accounts[target.id] ?? {};
+			const projects = limits.maxProjects === undefined ? "no project limit" : `at most ${limits.maxProjects} project${limits.maxProjects === 1 ? "" : "s"} at a time`;
+			const threshold =
+				kinds.get(target.id) === "api_key"
+					? "usage threshold: not applicable (API key)"
+					: limits.usageThreshold === "off"
+						? "usage threshold off"
+						: `no new project at ${limits.usageThreshold ?? DEFAULT_USAGE_THRESHOLD}% usage${limits.usageThreshold === undefined ? " (default)" : ""}`;
+			say(ctx, `${PREFIX}: ${target.id} ${note ? `is "${note}"` : "has no name or email yet"} \u00b7 ${projects} \u00b7 ${threshold}\n${LABEL_USAGE}`);
+			return;
+		}
+		if (parsed.kind === "projects") {
+			say(ctx, setNote(target.id, { maxProjects: parsed.maxProjects }));
+			return;
+		}
+		if (parsed.kind === "threshold") {
+			say(ctx, setNote(target.id, { usageThreshold: parsed.threshold }));
 			return;
 		}
 		if (parsed.kind === "clear") {
@@ -648,7 +887,13 @@ export default function multipleAccount(pi: ExtensionAPI) {
 			return { status: "error", error: `could not renew the login (${errorText(error)})`, relogin: true };
 		}
 		if (!token) return { status: "error", error: "not logged in", relogin: true };
-		return fetchUsage(fetch, { family, token, ...(baseUrl ? { baseUrl } : {}) });
+		const report = await fetchUsage(fetch, { family, token, ...(baseUrl ? { baseUrl } : {}) });
+		try {
+			usageCache.put(account.id, report); // the threshold uses what /usage just saw
+		} catch {
+			// cache busy: /usage still shows it
+		}
+		return report;
 	};
 
 	const usageText = async (ctx: ExtensionContext): Promise<string> => {
@@ -795,12 +1040,44 @@ export default function multipleAccount(pi: ExtensionAPI) {
 			holders: leases.holders(),
 			...(mainSessionId ? { mainKey: mainSessionId } : {}),
 			pid: process.pid,
+			accountFacts: (account) => accountFacts(account, ctx.model?.id),
+			waiting: leases.waiting(),
 		}) + (ctx.model && familyOf(ctx.model.provider, families) && pools.ok
 			? (() => {
 					const pool = routeOf(pools.value, familyOf(ctx.model!.provider, families)!, ctx.model!.id);
 					return pool ? `\nThis session: ${describe(ctx.model!.provider)} \u00b7 ${ctx.model!.id} \u2192 pool "${pool.name}"` : "";
 				})()
 			: "");
+
+	/** /pool facts of a chat-pool account: projects in use (and the limit), cached usage vs. threshold. */
+	const accountFacts = (account: string, modelId: string | undefined): string[] => {
+		const facts: string[] = [];
+		const note = settings.accounts[account];
+		const projects = new Set(
+			leases.holders().filter((h) => h.lease.kind === "agent" && h.lease.account === account && h.lease.project).map((h) => h.lease.project!),
+		);
+		if (note?.maxProjects !== undefined) facts.push(`projects ${projects.size}/${note.maxProjects}`);
+		else if (projects.size > 0) facts.push(`projects ${projects.size}`);
+		if (kinds.get(account) !== "oauth") return facts;
+		const threshold = note?.usageThreshold;
+		const now = Date.now();
+		let entry: ReturnType<typeof usageCache.get>;
+		try {
+			entry = usageCache.get(account);
+		} catch {
+			entry = undefined;
+		}
+		const fresh = entry?.status === "ok" && now - entry.at <= USAGE_STALE_MS;
+		const top = fresh
+			? (entry!.windows ?? []).filter((w) => windowApplies(w, modelId) && (w.resetAt === undefined || w.resetAt > now)).sort((a, b) => b.usedPercent - a.usedPercent)[0]
+			: undefined;
+		const limit = threshold === "off" ? "threshold off" : `threshold ${threshold ?? DEFAULT_USAGE_THRESHOLD}%`;
+		const block = blockOf(account, modelId, now);
+		// Shown when it matters: the account takes no new project, or a threshold was set for it.
+		if (block) facts.push(`usage ${block.label} \u2265 ${block.threshold}%: no new project`);
+		else if (threshold !== undefined) facts.push(top ? `usage ${Math.round(top.usedPercent)}% (${top.label}), ${limit}` : limit);
+		return facts;
+	};
 
 	/** "researcher (Telco-d083823891)" for an agent's session file; anything else as it is. */
 	const ownerName = (owner: string) => {
@@ -810,10 +1087,8 @@ export default function multipleAccount(pi: ExtensionAPI) {
 	};
 
 	/**
-	 * /pool reset <pool>: back to the pool's first account. Sessions and agents stay on the account
-	 * they moved to when one ran out; after that account is usable again (topped up, limit over),
-	 * this forgets the cooldowns of the pool's accounts, makes its agents start by priority on their
-	 * next run, and switches this session to the first account.
+	 * /pool reset <pool>: clear cooldowns and agents' affinity to other accounts. Their next run
+	 * chooses by occupancy, then priority; this main session switches to the first account.
 	 */
 	const reset = async (ctx: ExtensionContext, name: string | undefined): Promise<void> => {
 		if (!pools.ok) throw new EditError(`the pools in ${settingsPath} are not valid: ${pools.errors.join("; ")}`);
@@ -828,15 +1103,19 @@ export default function multipleAccount(pi: ExtensionAPI) {
 
 		let cleared = 0;
 		for (const account of members) cleared += cooldowns.clear(account);
-		const { owners, running } = leases.forget(others);
-		const windows = leases.holders().filter((h) => h.lease.kind === "main" && h.key !== mainSessionId && others.includes(h.lease.account));
+		const { owners, running } = pool.isSearch ? { owners: [] as string[], running: [] } : leases.forget(others);
+		// Every Pi window whose main session uses this pool goes back to `first` once, when idle.
+		const generation = pool.isSearch ? undefined : leases.bumpReset(name);
+		const windows = pool.isSearch
+			? []
+			: leases.holders().filter((h) => h.lease.kind === "main" && h.key !== mainSessionId && others.includes(h.lease.account));
 
 		const lines = [`${PREFIX}: pool "${name}" reset: ${describe(first)} is used first again`];
 		lines.push(`  cooldowns cleared: ${cleared}`);
-		if (owners.length > 0) lines.push(`  back to it on their next run: ${owners.map(ownerName).sort().join(", ")}`);
-		for (const h of running) lines.push(`  ${h.lease.label} is running on ${h.lease.account} now: it finishes this run there, then starts from ${first}`);
+		if (owners.length > 0) lines.push(`  affinity cleared for their next run (least occupied, then priority): ${owners.map(ownerName).sort().join(", ")}`);
+		for (const h of running) lines.push(`  ${h.lease.label} is running on ${h.lease.account} now: it finishes this run there, then chooses by occupancy and priority`);
 		if (owners.length === 0 && running.length === 0 && !pool.isSearch) lines.push("  no agent had moved to another account");
-		for (const h of windows) lines.push(`  another Pi window (pid ${h.lease.pid}) uses ${h.lease.account}: run /pool reset ${name} or /switch-account ${first} there`);
+		for (const h of windows) lines.push(`  another Pi window (pid ${h.lease.pid}) uses ${h.lease.account}: it switches to ${first} by itself when idle (if its model uses this pool; older versions of this package: run /pool reset ${name} there)`);
 		const skipped = members.filter((a) => !loggedIn.has(a) && members.indexOf(a) < members.indexOf(first));
 		if (skipped.length > 0) lines.push(`  note: ${skipped.join(", ")} come${skipped.length === 1 ? "s" : ""} before it in the pool but ${skipped.length === 1 ? "is" : "are"} not logged in`);
 
@@ -844,16 +1123,24 @@ export default function multipleAccount(pi: ExtensionAPI) {
 		const family = model ? familyOf(model.provider, families) : undefined;
 		const here = !!model && family === pool.family && !pool.isSearch && routeOf(pools.value, pool.family, model.id) === pool;
 		if (here && model.provider === first) lines.push(`  this session already uses ${first}`);
+		const busy = here && model.provider !== first && !ctx.isIdle();
+		if (busy) lines.push(`  this session switches to ${first} when the current turn is over`);
 		say(ctx, lines.join("\n"));
-		// Like /switch-account <first>: same model and thinking level; refused while a turn is running.
-		if (here && model.provider !== first) await switchTo(ctx, first);
+		// This window follows its own reset now; while a turn runs, followReset does it once idle.
+		if (generation !== undefined && seenResets && !busy) seenResets[name] = Math.max(seenResets[name] ?? 0, generation);
+		// Like /switch-account <first>: same model and thinking level.
+		if (here && model.provider !== first && !busy) {
+			pendingMain = undefined;
+			await switchTo(ctx, first);
+		}
 	};
 
 	const poolHelp = () =>
 		[
 			"/pool                  pools, their accounts, cooldowns and who uses which account",
 			"/pool clear [account]  forget cooldowns (all, or of one account)",
-			"/pool reset <pool>     back to the pool's first account: forget its cooldowns, agents start from it again, this session switches to it",
+			"/pool reset <pool>     clear cooldowns and agent affinity (next run: occupancy, then priority); this session and every",
+			"                       other Pi window whose model uses the pool switch to its first account once (when idle)",
 			"",
 			"Edit (validated, then saved to multiple-account.json):",
 			...Object.values(EDIT_USAGE).map((u) => `/pool ${u}`),

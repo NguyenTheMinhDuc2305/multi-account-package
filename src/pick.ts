@@ -5,8 +5,10 @@
  *                   it in the pool (by priority, wrapping around), for main sessions AND agents
  *                   Accounts cooling down come last (soonest first), as a last resort: a cooldown
  *                   can be an overestimate and a refused request is cheap.
- *   chooseAccount   keep the agent's last usable account; otherwise follow the same failover
- *                   order. New agents start by pool priority. No load balancing.
+ *   chooseAccount   least occupied ready account; ties prefer the previous account, then
+ *                   failover/priority order. Agent runs go through allocate.ts, which makes
+ *                   the same choice without limits but refuses (instead of picking a cooling
+ *                   account) when nothing is ready.
  *   stepAccount     `/switch-account next|prev` inside a pool
  */
 import type { PoolMember } from "./pools.ts";
@@ -14,7 +16,7 @@ import type { PoolMember } from "./pools.ts";
 export interface AccountState {
 	/** Until when the account is cooling down for this model, if it is. */
 	coolingUntil(account: string): number | undefined;
-	/** Informational only. Account selection deliberately ignores occupancy. */
+	/** Live occupants, excluding this run's own lease (global across pools). */
 	users(account: string): number;
 	/** Logged in (accounts that are not are never picked). */
 	usable(account: string): boolean;
@@ -30,13 +32,14 @@ function after(accounts: readonly string[], current: string | undefined, step: 1
 }
 
 export function failoverOrder(members: readonly PoolMember[], current: string, state: AccountState): string[] {
-	const pool = members.map((m) => m.account).filter((a) => state.usable(a) || a === current);
-	const others = after(pool, current);
+	const inPool = members.some((m) => m.account === current);
+	const pool = members.map((m) => m.account).filter((a) => state.usable(a) || (inPool && a === current));
+	const others = after(pool, inPool ? current : undefined);
 	const ready = others.filter((a) => state.coolingUntil(a) === undefined);
-	const cooling = [current, ...others]
+	const cooling = [...(inPool ? [current] : []), ...others]
 		.filter((a) => state.coolingUntil(a) !== undefined)
 		.sort((a, b) => state.coolingUntil(a)! - state.coolingUntil(b)!);
-	return [...(state.coolingUntil(current) === undefined ? [current] : []), ...ready, ...cooling];
+	return [...(inPool && state.coolingUntil(current) === undefined ? [current] : []), ...ready, ...cooling];
 }
 
 export type ChoiceReason = "previous" | "priority" | "next" | "cooling";
@@ -50,7 +53,10 @@ export function chooseAccount(
 	if (pool.length === 0) return undefined;
 	const hasPrevious = previous !== undefined && pool.some((m) => m.account === previous);
 	const start = hasPrevious ? previous! : pool[0]!.account;
-	const account = failoverOrder(pool, start, state)[0]!;
+	const order = failoverOrder(pool, start, state);
+	const ready = order.filter((a) => state.coolingUntil(a) === undefined);
+	// Stable sort preserves previous-account affinity, then the existing failover order, on ties.
+	const account = ready.sort((a, b) => state.users(a) - state.users(b))[0] ?? order[0]!;
 	const reason: ChoiceReason = state.coolingUntil(account) !== undefined
 		? "cooling"
 		: account === previous ? "previous" : hasPrevious ? "next" : "priority";

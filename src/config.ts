@@ -4,14 +4,17 @@
  *   {
  *     "accounts": {
  *       "anthropic":           { "name": "Personal", "email": "me@example.com" },
- *       "anthropic-account-2": { "name": "Work",     "email": "me@company.com" }
+ *       "anthropic-account-2": { "name": "Work",     "email": "me@company.com",
+ *                                "maxProjects": 2, "usageThreshold": 90 }
  *     },
  *     "families": ["anthropic", "openai-codex"],
  *     "pools": { … }, "tools": { … }, "fallbackCooldownMinutes": 5, "maxCooldownMinutes": 60
  *   }
  *
  * `accounts` gives accounts a name and an email, shown in /login, /switch-account, /usage and /pool
- * (set them with /label-account). `families` chooses the providers that get extra accounts
+ * (set them with /label-account). `maxProjects` (no limit when absent) and `usageThreshold`
+ * (percent, or "off"; 85 when absent) apply when an agent run asks for an account (allocate.ts);
+ * set them with `/label-account <account> projects <n|off>` / `threshold <percent|off>`. `families` chooses the providers that get extra accounts
  * (default: anthropic, openai-codex). The pool keys are described in pools.ts; they are kept as
  * written here and validated there. The 0.1 format `"labels": { "<account>": "<text>" }` is still
  * read, as the name. A missing or broken file reads as empty.
@@ -25,7 +28,18 @@ import { readFileSync } from "node:fs";
 export interface AccountNote {
 	name?: string;
 	email?: string;
+	/** At most this many projects' agent runs at a time on this account. */
+	maxProjects?: number;
+	/** No new project at or over this cached usage (percent); "off" = never. Default 85. */
+	usageThreshold?: number | "off";
 }
+
+/** A note worth keeping in the file. */
+export const hasNote = (note: AccountNote): boolean =>
+	!!(note.name || note.email || note.maxProjects !== undefined || note.usageThreshold !== undefined);
+
+export const validMaxProjects = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 1000;
+export const validThreshold = (v: unknown): v is number | "off" => v === "off" || (typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 100);
 
 export interface Settings {
 	accounts: Record<string, AccountNote>;
@@ -70,7 +84,9 @@ export function readSettings(path: string): { settings: Settings; error?: string
 			const merged: AccountNote = { ...settings.accounts[id] };
 			if (text(note.name)) merged.name = text(note.name);
 			if (text(note.email)) merged.email = text(note.email);
-			if (merged.name || merged.email) settings.accounts[id] = merged;
+			if (validMaxProjects(note.maxProjects)) merged.maxProjects = note.maxProjects;
+			if (validThreshold(note.usageThreshold)) merged.usageThreshold = note.usageThreshold;
+			if (hasNote(merged)) settings.accounts[id] = merged;
 		}
 	}
 	if (Array.isArray(obj.families) && obj.families.every((f) => typeof f === "string" && f.length > 0)) {
@@ -85,8 +101,16 @@ export function writeSettings(path: string, settings: Settings): void {
 	const out: Record<string, unknown> = {};
 	const accounts = Object.fromEntries(
 		Object.entries(settings.accounts)
-			.filter(([, note]) => note.name || note.email)
-			.map(([id, note]) => [id, { ...(note.name ? { name: note.name } : {}), ...(note.email ? { email: note.email } : {}) }]),
+			.filter(([, note]) => hasNote(note))
+			.map(([id, note]) => [
+				id,
+				{
+					...(note.name ? { name: note.name } : {}),
+					...(note.email ? { email: note.email } : {}),
+					...(note.maxProjects !== undefined ? { maxProjects: note.maxProjects } : {}),
+					...(note.usageThreshold !== undefined ? { usageThreshold: note.usageThreshold } : {}),
+				},
+			]),
 	);
 	if (Object.keys(accounts).length > 0) out.accounts = accounts;
 	const defaults = [...DEFAULT_FAMILIES] as string[];
