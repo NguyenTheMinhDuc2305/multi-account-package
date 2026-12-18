@@ -1,6 +1,7 @@
 /** Arguments of `/label-account`. Pure. */
 import { accountId, parseAccount } from "./slots.ts";
 import type { AccountInfo } from "./switch.ts";
+import type { ThresholdKind } from "./thresholds.ts";
 
 export type LabelArgs =
 	/** Show the current name/email of an account (no change). */
@@ -9,8 +10,11 @@ export type LabelArgs =
 	| { kind: "clear"; account: string }
 	/** Project limit: a number, or null = no limit. */
 	| { kind: "projects"; account: string; maxProjects: number | null }
-	/** Usage threshold: percent, "off", or null = back to the default. */
-	| { kind: "threshold"; account: string; threshold: number | "off" | null }
+	/**
+	 * Usage threshold: percent, "off", or null = back to the default. Without `window`: the general value
+	 * (fallback for both kinds); with it: only 5-hour (session) or 7-day (weekly) windows (null = inherit general).
+	 */
+	| { kind: "threshold"; account: string; threshold: number | "off" | null; window?: ThresholdKind }
 	| { kind: "error"; error: string };
 
 export const LABEL_USAGE = [
@@ -20,7 +24,9 @@ export const LABEL_USAGE = [
 	"/label-account <account> email <address>         set only the email",
 	"/label-account <account> clear                   forget both",
 	"/label-account <account> projects <n|off>        at most n projects' agent runs at a time (off = no limit)",
-	"/label-account <account> threshold <percent|off|default>  no new project at this usage (default 85%)",
+	"/label-account <account> threshold <percent|off|default>  no new project at this usage (default 85%; both kinds)",
+	"/label-account <account> threshold session <percent|off|default>  only 5-hour windows (default = use the general value)",
+	"/label-account <account> threshold weekly <percent|off|default>   only 7-day windows, incl. 7d Opus/Sonnet",
 ].join("\n");
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -70,14 +76,22 @@ export function parseLabelArgs(argv: readonly string[]): LabelArgs {
 			? { kind: "projects", account, maxProjects: n }
 			: { kind: "error", error: `projects takes a whole number from 1 (or off), not "${rest[1]}"` };
 	}
-	if (field === "threshold" && rest.length === 2) {
-		const value = rest[1]!.toLowerCase();
-		if (value === "off") return { kind: "threshold", account, threshold: "off" };
-		if (value === "default") return { kind: "threshold", account, threshold: null };
+	if (field === "threshold" && (rest.length === 2 || rest.length === 3)) {
+		let window: ThresholdKind | undefined;
+		if (rest.length === 3) {
+			const w = rest[1]!.toLowerCase();
+			if (w !== "session" && w !== "weekly") return { kind: "error", error: `threshold takes session or weekly before the value, not "${rest[1]}"` };
+			window = w;
+		}
+		const raw = rest[rest.length - 1]!;
+		const value = raw.toLowerCase();
+		const result = (threshold: number | "off" | null): LabelArgs => ({ kind: "threshold", account, threshold, ...(window ? { window } : {}) });
+		if (value === "off") return result("off");
+		if (value === "default") return result(null);
 		const n = Number(value.replace(/%$/, ""));
 		return Number.isFinite(n) && n > 0 && n <= 100
-			? { kind: "threshold", account, threshold: n }
-			: { kind: "error", error: `threshold takes a percent from 1 to 100 (or off, default), not "${rest[1]}"` };
+			? result(n)
+			: { kind: "error", error: `threshold takes a percent from 1 to 100 (or off, default), not "${raw}"` };
 	}
 	if (field === "name" && rest.length > 1) return { kind: "set", account, name: rest.slice(1).join(" ") };
 	if (field === "email" && rest.length > 1) {

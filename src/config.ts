@@ -5,7 +5,8 @@
  *     "accounts": {
  *       "anthropic":           { "name": "Personal", "email": "me@example.com" },
  *       "anthropic-account-2": { "name": "Work",     "email": "me@company.com",
- *                                "maxProjects": 2, "usageThreshold": 90 }
+ *                                "maxProjects": 2, "usageThreshold": 90,
+ *                                "usageThresholdWeekly": 70 }
  *     },
  *     "families": ["anthropic", "openai-codex"],
  *     "pools": { … }, "tools": { … }, "fallbackCooldownMinutes": 5, "maxCooldownMinutes": 60
@@ -14,12 +15,15 @@
  * `accounts` gives accounts a name and an email, shown in /login, /switch-account, /usage and /pool
  * (set them with /label-account). `maxProjects` (no limit when absent) and `usageThreshold`
  * (percent, or "off"; 85 when absent) apply when an agent run asks for an account (allocate.ts);
- * set them with `/label-account <account> projects <n|off>` / `threshold <percent|off>`. `families` chooses the providers that get extra accounts
+ * `usageThresholdSession` / `usageThresholdWeekly` override it for 5-hour / 7-day windows (absent =
+ * the general value; see thresholds.ts). Set them with `/label-account <account> projects <n|off>` /
+ * `threshold [session|weekly] <percent|off|default>`. `families` chooses the providers that get extra accounts
  * (default: anthropic, openai-codex). The pool keys are described in pools.ts; they are kept as
  * written here and validated there. The 0.1 format `"labels": { "<account>": "<text>" }` is still
  * read, as the name. A missing or broken file reads as empty.
  */
 import { POOL_KEYS, type PoolsRaw } from "./pools.ts";
+import { validThreshold as validThresholdValue, type ThresholdValue } from "./thresholds.ts";
 import { DEFAULT_FAMILIES } from "./slots.ts";
 import { writeFileAtomic } from "./state-file.ts";
 import { readFileSync } from "node:fs";
@@ -30,16 +34,21 @@ export interface AccountNote {
 	email?: string;
 	/** At most this many projects' agent runs at a time on this account. */
 	maxProjects?: number;
-	/** No new project at or over this cached usage (percent); "off" = never. Default 85. */
-	usageThreshold?: number | "off";
+	/** General: no new project at or over this cached usage (percent); "off" = never. Default 85. */
+	usageThreshold?: ThresholdValue;
+	/** 5-hour (session) windows; absent = the general value. */
+	usageThresholdSession?: ThresholdValue;
+	/** 7-day windows incl. model weeklies ("7d Opus"); absent = the general value. */
+	usageThresholdWeekly?: ThresholdValue;
 }
 
 /** A note worth keeping in the file. */
 export const hasNote = (note: AccountNote): boolean =>
-	!!(note.name || note.email || note.maxProjects !== undefined || note.usageThreshold !== undefined);
+	!!(note.name || note.email || note.maxProjects !== undefined || note.usageThreshold !== undefined ||
+		note.usageThresholdSession !== undefined || note.usageThresholdWeekly !== undefined);
 
 export const validMaxProjects = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 1000;
-export const validThreshold = (v: unknown): v is number | "off" => v === "off" || (typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 100);
+export const validThreshold = validThresholdValue;
 
 export interface Settings {
 	accounts: Record<string, AccountNote>;
@@ -86,6 +95,8 @@ export function readSettings(path: string): { settings: Settings; error?: string
 			if (text(note.email)) merged.email = text(note.email);
 			if (validMaxProjects(note.maxProjects)) merged.maxProjects = note.maxProjects;
 			if (validThreshold(note.usageThreshold)) merged.usageThreshold = note.usageThreshold;
+			if (validThreshold(note.usageThresholdSession)) merged.usageThresholdSession = note.usageThresholdSession;
+			if (validThreshold(note.usageThresholdWeekly)) merged.usageThresholdWeekly = note.usageThresholdWeekly;
 			if (hasNote(merged)) settings.accounts[id] = merged;
 		}
 	}
@@ -109,6 +120,8 @@ export function writeSettings(path: string, settings: Settings): void {
 					...(note.email ? { email: note.email } : {}),
 					...(note.maxProjects !== undefined ? { maxProjects: note.maxProjects } : {}),
 					...(note.usageThreshold !== undefined ? { usageThreshold: note.usageThreshold } : {}),
+					...(note.usageThresholdSession !== undefined ? { usageThresholdSession: note.usageThresholdSession } : {}),
+					...(note.usageThresholdWeekly !== undefined ? { usageThresholdWeekly: note.usageThresholdWeekly } : {}),
 				},
 			]),
 	);

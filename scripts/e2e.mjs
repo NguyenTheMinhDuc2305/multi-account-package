@@ -338,7 +338,7 @@ try {
 		[
 			"subscriptions by number, then the API key",
 			// Account 1's fake 5h window is at 100% (scenario 7 cached it): it takes no new agent project.
-			/ 1\. anthropic +subscription · usage 5h session 100% ≥ 85%: no new project\n +2\. anthropic-account-2 \(Work · work@example\.com\) +subscription · ● this session\n +3\. anthropic-account-3 \(Night · night@example\.com\) +subscription\n +4\. anthropic-account-4 +API key \(billed per token\)/.test(out),
+			/ 1\. anthropic +subscription · usage session 5h 100% ≥ 85%: no new project\n +2\. anthropic-account-2 \(Work · work@example\.com\) +subscription · ● this session\n +3\. anthropic-account-3 \(Night · night@example\.com\) +subscription\n +4\. anthropic-account-4 +API key \(billed per token\)/.test(out),
 		],
 		["anthropic-search holds the API key only", /\nanthropic-search · anthropic_web_search \(claude-haiku-5-5, ≤5 searches\) · automatic\n +1\. anthropic-account-4 +API key/.test(out)],
 		["this session's pool", /This session: anthropic-account-2 \(Work · work@example\.com\) · claude-opus-4-8 → pool "anthropic"/.test(out)],
@@ -506,7 +506,7 @@ try {
 		["-e", join(PKG, "scripts", "acquire-e2e.ts"), "-p", "/label-account anthropic projects 1", "/label-account anthropic-account-2 projects 1", "/label-account anthropic-account-2", "/test-agent-limits", "/pool", "/switch-account list", "/label-account anthropic projects off", "/label-account anthropic-account-2 projects off"],
 		(out, keys) => [
 			["limits saved", /anthropic takes agent runs of at most 1 project at a time/.test(out) && JSON.parse(readFileSync(join(dir, "multiple-account.json"), "utf8")).accounts?.anthropic?.usageThreshold === "off"],
-			["/label-account shows limit and threshold", /anthropic-account-2 is "Work · work@example\.com" · at most 1 project at a time · no new project at 85% usage \(default\)/.test(out)],
+			["/label-account shows limit and threshold", /anthropic-account-2 is "Work · work@example\.com" · at most 1 project at a time · usage thresholds session 85% \(default\) · weekly 85% \(default\)/.test(out)],
 			["limits, same-project sharing, FIFO and cooling refusal", out.includes("AGENT LIMITS PASS")],
 			["/pool shows the limit and the waiting project", /\n +\d+\. anthropic +subscription .*projects 0\/1.*threshold off/.test(out) && /waiting for an account \(oldest first\): 1\. .*e2e-p4/.test(out)],
 			["/switch-account list shows the limits", /anthropic-account-2 \(Work · work@example\.com\) · projects ≤ 1/.test(out)],

@@ -192,12 +192,16 @@ These apply **only when a run asks for an account** (a new or resumed agent run)
 |---|---|
 | `/label-account anthropic-account-3 projects 2` | At most 2 projects' agent runs at a time on this account |
 | `/label-account anthropic-account-3 projects off` | No project limit (the default) |
-| `/label-account anthropic-account-3 threshold 90` | No **new** project while its cached usage is at or over 90% (default 85%) |
+| `/label-account anthropic-account-3 threshold 90` | General threshold: no **new** project while cached usage of any window is at or over 90% (default 85%) |
 | `/label-account anthropic-account-3 threshold off` / `default` | Never / back to 85% |
-| `/label-account anthropic-account-3` | Shows name, email, project limit and threshold |
+| `/label-account anthropic-account-3 threshold session 95` | Only 5-hour (session) windows: 95% |
+| `/label-account anthropic-account-3 threshold weekly 70` | Only 7-day windows, including model weeklies such as "7d Opus" / "7d Sonnet": 70% |
+| `/label-account anthropic-account-3 threshold session off` / `weekly default` | That kind never blocks / back to the general value |
+| `/label-account anthropic-account-3` | Shows name, email, project limit and the effective session and weekly thresholds with their source |
 
 - **Project** = the run's project directory, absolute and normalized (case-insensitive on Windows). custom-pi-subagent-package sends its working directory. Several agents of one project on one account count as **one** project there. Only live agent-run leases count; idle main sessions do not. Counts are global per account, also when the account is in two pools (e.g. `fable` and `anthropic`).
-- **Usage threshold** (subscription logins only; API keys have no usage windows): when any usage window that applies to the model (5-hour, weekly, and the model's own weekly window such as "7d Opus" for Opus models) is at or over the threshold, the account takes no new project; a project already on it may keep using it. Usage comes from a shared cache, `multiple-account-usage.json`, refreshed in the background (entries older than 5 minutes, one refresher at a time across Pi windows, only while a window runs agents; `/usage` also fills it). An acquire never waits for it: usage older than 15 minutes, or not readable, counts as unknown and never blocks. No token is ever stored or logged.
+- **Usage threshold** (subscription logins only; API keys have no usage windows): when any usage window that applies to the model (5-hour, weekly, and the model's own weekly window such as "7d Opus" for Opus models) is at or over the threshold **of its kind**, the account takes no new project; a project already on it may keep using it. Usage comes from a shared cache, `multiple-account-usage.json`, refreshed in the background (entries older than 5 minutes, one refresher at a time across Pi windows, only while a window runs agents; `/usage` also fills it). An acquire never waits for it: usage older than 15 minutes, or not readable, counts as unknown and never blocks. No token is ever stored or logged.
+- **Thresholds per window kind**: a window is a *session* window when its name is an hour window (`5h session`) and a *weekly* window when it is a day window (`7d weekly`, `7d Opus`, `7d Sonnet`); a window of any other kind uses the general threshold. Each kind uses its own value when set, otherwise the account's general value (`threshold <percent|off>`), otherwise 85%. For example `threshold 90` + `threshold weekly 70`: a new project is refused at 90% of the 5-hour window or at 70% of a weekly window. `threshold session off` lets only weekly windows block. The general command works as before and stays the fallback for both kinds.
 - **Queue**: when no account of the pool can take the project (project limits, threshold, or every account cooling), the run is refused before it starts, and the project waits in a first-in-first-out queue of that pool (shared by every Pi window). Asking again keeps its place. When a slot frees, the oldest waiting project gets it: a newer project is refused while an older one needs the free slots. A project already holding a slot in the pool is never held back by the queue. A waiting project that stops asking (2 minutes past its retry time) or whose Pi process ended is dropped. Without project limits the queue never delays a run once an account is ready.
 
 The refusal (the subagent run fails before any model request) has a stable form, which custom-competition-package reads:
@@ -210,12 +214,13 @@ no account available yet in pool "<pool>" (<reason>); not started, retry in <N>s
 no account available yet in pool "anthropic" (project limit reached; queue position 2); not started, retry in 30s
 no account available yet in pool "fable" (all accounts cooling until 14:05); not started, retry in 900s
 no account available yet in pool "anthropic" (free slots kept for 1 older waiting project; queue position 2); not started, retry in 30s
-no account available yet in pool "anthropic" (usage 5h session 91% at or over 85%; queue position 1); not started, retry in 30s
+no account available yet in pool "anthropic" (usage session 5h 91% ≥ 85%; queue position 1); not started, retry in 30s
+no account available yet in pool "anthropic" (usage weekly 7d 72% ≥ 70%; queue position 1); not started, retry in 30s
 ```
 
 The acquire reply is `{ pooled: true, pool, error, wait: { kind: "limit" | "queue" | "cooling", retryAfterSec, position? } }`. `retryAfterSec` is 30 while projects wait for a slot (sooner if a cooldown ends first), or the time until the first cooldown ends when every account is cooling (5 seconds to 15 minutes). The time is local (`HH:MM`; with the date when it is not today).
 
-`/pool` shows per account `projects 1/2` (in use / limit), `usage 5h session 91% ≥ 85%: no new project` when the threshold applies, a configured threshold, and the waiting projects of each pool; `/switch-account list` shows the configured limits.
+The usage reason names the window kind, the window and the threshold of that kind (`usage weekly 7d Opus 99% ≥ 90%`). `/pool` shows per account `projects 1/2` (in use / limit), `usage weekly 7d 72% ≥ 70%: no new project` when a threshold applies, the configured thresholds (`threshold 90%` when only the general value is set, otherwise `threshold session 90% · weekly 70%`), and the waiting projects of each pool; `/switch-account list` shows the same configured limits.
 
 #### Lease locking and crash recovery
 
@@ -245,7 +250,7 @@ Anthropic's web search (server tool of the Messages API), for the model to call:
 | `/label-account anthropic name Duc Nguyen` | Only the name |
 | `/label-account anthropic email me@example.com` | Only the email |
 | `/label-account anthropic-account-2 clear` | Forget both |
-| `/label-account anthropic-account-2 projects <n\|off>` / `threshold <percent\|off\|default>` | Project limit and usage threshold for agent runs (see [Project limits](#project-limits-usage-threshold-and-the-waiting-queue)) |
+| `/label-account anthropic-account-2 projects <n\|off>` / `threshold [session\|weekly] <percent\|off\|default>` | Project limit and usage thresholds for agent runs (see [Project limits](#project-limits-usage-threshold-and-the-waiting-queue)) |
 
 The name and email appear in `/login` (`Anthropic (account 2 · Work · me@company.com)`), `/switch-account`, `/usage`, `/pool` and the switch messages. You type them yourself: the package does not read them from the provider, so check the email on the sign-in page when you log in. Logging the **same** Claude account into two slots can make the provider revoke the older slot's token (`401 … has been revoked`).
 
@@ -297,7 +302,7 @@ From a shell: `pi -p "/usage"`.
   "accounts": {
     "anthropic":           { "name": "Personal", "email": "me@example.com" },
     "anthropic-account-2": { "name": "Work",     "email": "me@company.com" },
-    "anthropic-account-3": { "name": "Console",  "maxProjects": 2, "usageThreshold": 90 }
+    "anthropic-account-3": { "name": "Console",  "maxProjects": 2, "usageThreshold": 90, "usageThresholdWeekly": 70 }
   },
   "families": ["anthropic", "openai-codex"],
   "pools": {
@@ -312,7 +317,7 @@ From a shell: `pi -p "/usage"`.
 
 Every key is optional; the `/pool` and `/label-account` commands write this file for you.
 
-- `accounts`: name and email of each account. (The 0.1 `"labels"` entries are still read, as names.) `maxProjects` (whole number ≥ 1; absent = no limit) and `usageThreshold` (percent 1–100 or `"off"`; absent = 85) apply when an agent run asks for an account; invalid values are ignored.
+- `accounts`: name and email of each account. (The 0.1 `"labels"` entries are still read, as names.) `maxProjects` (whole number ≥ 1; absent = no limit) and `usageThreshold` (percent 1–100 or `"off"`; absent = 85) apply when an agent run asks for an account. `usageThresholdSession` / `usageThresholdWeekly` (same values) override the general value for 5-hour / 7-day windows; absent = the general value. Invalid values are ignored.
 - `families`: built-in providers that get extra accounts (default: `anthropic`, `openai-codex`).
 - `pools`: pools you have edited. A pool not listed follows the logins. `default: true` takes every model of its provider that no other pool lists in `models`.
 - `tools`: `anthropic_web_search` and `codex_web_search` → each tool's pool and model, or `false` (off). Anthropic supports `maxSearches`; Codex accepts the setting but its endpoint does not enforce it.
@@ -344,7 +349,7 @@ Every key is optional; the `/pool` and `/label-account` commands write this file
 - Pi processes running an older version of this package do not take part in project limits, the queue, the usage cache or `/pool reset` following, and they rewrite `multiple-account-leases.json` without the queue and reset counters (queued projects then simply ask again and are queued anew). Update every Pi window together.
 - Project limits and the threshold are checked when a run starts. A run that fails over to another account during its run counts there from then on, even if that exceeds the limit. The queue is per pool: an account shared by two pools gives its free slot to whichever pool's oldest project asks first.
 - The usage threshold is as fresh as the cache (refreshed at most every 5 minutes, only while agents run); a run can start on an account that crossed the threshold since. Unknown usage never blocks.
-- Which usage window applies to which model is inferred from the window's name ("7d Opus" → Opus models); other windows apply to every model.
+- Which usage window applies to which model is inferred from the window's name ("7d Opus" → Opus models); other windows apply to every model. Its kind (session/weekly) is inferred from the name too (`5h …` / `7d …`); a window the package does not recognise uses the general threshold.
 - Known issue: after a 429 from Anthropic, the cooldown uses the fallback (5 minutes) instead of the provider's `Retry-After`; the e2e check `account 2 cooling ~2 minutes` fails for this reason. Switching itself is not affected.
 - Rotating several subscription accounts may break a provider's terms of service; check them yourself.
 
@@ -375,6 +380,7 @@ src/cooldown.ts       cooldowns                                                 
 src/leases.ts         who uses which account, waiting projects, reset counters          (pure; store injected)
 src/allocate.ts       agent-run allocation: project limits, threshold, queue, refusal   (pure)
 src/usage-cache.ts    shared usage cache, threshold check, full-window reset times     (pure; store injected)
+src/thresholds.ts     window kinds, per-kind thresholds and inheritance, threshold text (pure)
 src/reset-follow.ts   following a /pool reset of another window                         (pure)
 src/state-file.ts     shared JSON state files
 src/search/           anthropic_web_search and codex_web_search

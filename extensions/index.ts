@@ -36,6 +36,7 @@ import { type FamilyView, formatList } from "../src/format.ts";
 import { isEmail, LABEL_USAGE, parseLabelArgs, resolveLabelAccount } from "../src/label.ts";
 import { emptyLeases, HEARTBEAT_MS, LeaseBook, type LeaseState, parseLeaseState } from "../src/leases.ts";
 import { followResets } from "../src/reset-follow.ts";
+import { effectiveThreshold, KIND_FIELD, THRESHOLD_KINDS, thresholdDetail, thresholdShort, windowKind } from "../src/thresholds.ts";
 import { emptyUsageCache, fullWindowReset, parseUsageCache, UsageCache, type UsageCacheState, usageBlock, USAGE_STALE_MS, windowApplies } from "../src/usage-cache.ts";
 import { type AccountState, failoverOrder, stepAccount } from "../src/pick.ts";
 import { applyPoolEdit, EDIT_COMMANDS, EDIT_USAGE, EditError, type EditEnv } from "../src/pool-edit.ts";
@@ -630,7 +631,7 @@ export default function multipleAccount(pi: ExtensionAPI) {
 	const blockOf = (account: string, modelId: string | undefined, now: number): UsageBlock | undefined => {
 		if (kinds.get(account) !== "oauth") return undefined; // API keys have no windows
 		try {
-			return usageBlock(usageCache.get(account), modelId, settings.accounts[account]?.usageThreshold, now);
+			return usageBlock(usageCache.get(account), modelId, settings.accounts[account], now);
 		} catch {
 			return undefined; // unreadable cache = unknown = not blocking
 		}
@@ -744,12 +745,13 @@ export default function multipleAccount(pi: ExtensionAPI) {
 	const knownAccounts = (): AccountInfo[] =>
 		accountInfos([...new Set([...loggedIn, ...Object.keys(settings.accounts)])], families, settings.accounts);
 
-	/** "projects ≤ 2 · threshold 90%" (only what is set; the threshold default is not repeated). */
+	/** "projects ≤ 2 · threshold 90%" / "threshold session 70% · weekly 90%" (only when something is set). */
 	const limitText = (id: string): string => {
 		const note = settings.accounts[id];
 		const parts: string[] = [];
 		if (note?.maxProjects !== undefined) parts.push(`projects ≤ ${note.maxProjects}`);
-		if (note?.usageThreshold !== undefined) parts.push(note.usageThreshold === "off" ? "threshold off" : `threshold ${note.usageThreshold}%`);
+		const threshold = thresholdShort(note);
+		if (threshold) parts.push(threshold);
 		return parts.join(" \u00b7 ");
 	};
 
@@ -773,14 +775,17 @@ export default function multipleAccount(pi: ExtensionAPI) {
 
 	// ---- names and emails ----------------------------------------------------------------------
 
-	type NoteChange = { name?: string | null; email?: string | null; maxProjects?: number | null; usageThreshold?: number | "off" | null };
+	type NoteChange = {
+		name?: string | null; email?: string | null; maxProjects?: number | null;
+		usageThreshold?: number | "off" | null; usageThresholdSession?: number | "off" | null; usageThresholdWeekly?: number | "off" | null;
+	};
 
 	/** Change an account's note; `null` clears a field. Returns the confirmation. */
 	const setNote = (id: string, change: NoteChange): string => {
 		loadSettings(); // pick up edits made outside this process
 		if (settingsError) throw new Error(`fix ${settingsPath} first: ${settingsError}`);
 		const note: AccountNote = { ...settings.accounts[id] };
-		for (const field of ["name", "email", "maxProjects", "usageThreshold"] as const) {
+		for (const field of ["name", "email", "maxProjects", "usageThreshold", "usageThresholdSession", "usageThresholdWeekly"] as const) {
 			const value = change[field];
 			if (value === undefined) continue;
 			if (value === null || value === "") delete note[field];
@@ -796,9 +801,11 @@ export default function multipleAccount(pi: ExtensionAPI) {
 				? `${PREFIX}: ${id} has no project limit`
 				: `${PREFIX}: ${id} takes agent runs of at most ${note.maxProjects} project${note.maxProjects === 1 ? "" : "s"} at a time (applied when a run starts; more wait in a queue)`;
 		}
-		if (change.usageThreshold !== undefined) {
-			if (note.usageThreshold === "off") return `${PREFIX}: ${id}: usage threshold off (its usage never keeps a new project away)`;
-			return `${PREFIX}: ${id} takes no new project at ${note.usageThreshold ?? DEFAULT_USAGE_THRESHOLD}% usage or more${note.usageThreshold === undefined ? " (default)" : ""}${kinds.get(id) === "api_key" ? "; note: it is an API key, which has no usage windows, so this does not apply" : ""}`;
+		if (change.usageThreshold !== undefined || change.usageThresholdSession !== undefined || change.usageThresholdWeekly !== undefined) {
+			const apiKey = kinds.get(id) === "api_key" ? "; note: it is an API key, which has no usage windows, so this does not apply" : "";
+			const allOff = THRESHOLD_KINDS.every((k) => effectiveThreshold(note, k).value === "off") && effectiveThreshold(note, "other").value === "off";
+			if (allOff) return `${PREFIX}: ${id}: usage threshold off (its usage never keeps a new project away)${apiKey}`;
+			return `${PREFIX}: ${id} takes no new project at or over its usage thresholds: ${thresholdDetail(note)}${apiKey}`;
 		}
 		const now = noteText(note);
 		return now ? `${PREFIX}: ${id} is now "${now}"` : `${PREFIX}: name and email of ${id} cleared`;
@@ -852,9 +859,7 @@ export default function multipleAccount(pi: ExtensionAPI) {
 			const threshold =
 				kinds.get(target.id) === "api_key"
 					? "usage threshold: not applicable (API key)"
-					: limits.usageThreshold === "off"
-						? "usage threshold off"
-						: `no new project at ${limits.usageThreshold ?? DEFAULT_USAGE_THRESHOLD}% usage${limits.usageThreshold === undefined ? " (default)" : ""}`;
+					: `usage thresholds ${thresholdDetail(limits)} (no new project at or over; off = never)`;
 			say(ctx, `${PREFIX}: ${target.id} ${note ? `is "${note}"` : "has no name or email yet"} \u00b7 ${projects} \u00b7 ${threshold}\n${LABEL_USAGE}`);
 			return;
 		}
@@ -863,7 +868,8 @@ export default function multipleAccount(pi: ExtensionAPI) {
 			return;
 		}
 		if (parsed.kind === "threshold") {
-			say(ctx, setNote(target.id, { usageThreshold: parsed.threshold }));
+			const field = parsed.window ? KIND_FIELD[parsed.window] : "usageThreshold";
+			say(ctx, setNote(target.id, { [field]: parsed.threshold }));
 			return;
 		}
 		if (parsed.kind === "clear") {
@@ -1059,7 +1065,7 @@ export default function multipleAccount(pi: ExtensionAPI) {
 		if (note?.maxProjects !== undefined) facts.push(`projects ${projects.size}/${note.maxProjects}`);
 		else if (projects.size > 0) facts.push(`projects ${projects.size}`);
 		if (kinds.get(account) !== "oauth") return facts;
-		const threshold = note?.usageThreshold;
+		const limit = thresholdShort(note);
 		const now = Date.now();
 		let entry: ReturnType<typeof usageCache.get>;
 		try {
@@ -1071,11 +1077,13 @@ export default function multipleAccount(pi: ExtensionAPI) {
 		const top = fresh
 			? (entry!.windows ?? []).filter((w) => windowApplies(w, modelId) && (w.resetAt === undefined || w.resetAt > now)).sort((a, b) => b.usedPercent - a.usedPercent)[0]
 			: undefined;
-		const limit = threshold === "off" ? "threshold off" : `threshold ${threshold ?? DEFAULT_USAGE_THRESHOLD}%`;
 		const block = blockOf(account, modelId, now);
 		// Shown when it matters: the account takes no new project, or a threshold was set for it.
 		if (block) facts.push(`usage ${block.label} \u2265 ${block.threshold}%: no new project`);
-		else if (threshold !== undefined) facts.push(top ? `usage ${Math.round(top.usedPercent)}% (${top.label}), ${limit}` : limit);
+		else if (limit !== undefined) {
+			const of = top ? effectiveThreshold(note, windowKind(top.label)).value : undefined;
+			facts.push(top ? `usage ${Math.round(top.usedPercent)}% (${top.label}${of === undefined ? "" : `, limit ${of === "off" ? "off" : `${of}%`}`}), ${limit}` : limit);
+		}
 		return facts;
 	};
 
@@ -1213,7 +1221,13 @@ export default function multipleAccount(pi: ExtensionAPI) {
 	pi.registerCommand("label-account", {
 		description: "Note an account's name and email: /label-account [<account> <name> [email] | <account> clear]",
 		getArgumentCompletions: (prefix) =>
-			complete(prefix, [...knownAccounts().map((a) => a.id), ...registered.keys()], (done) => (done.length === 1 ? ["name", "email", "clear"] : [])),
+			complete(prefix, [...knownAccounts().map((a) => a.id), ...registered.keys()], (done) => {
+				if (done.length === 1) return ["name", "email", "clear", "projects", "threshold"];
+				if (done.length === 2 && done[1] === "threshold") return [...THRESHOLD_KINDS, "off", "default", String(DEFAULT_USAGE_THRESHOLD)];
+				if (done.length === 2 && done[1] === "projects") return ["off"];
+				if (done.length === 3 && done[1] === "threshold" && (THRESHOLD_KINDS as readonly string[]).includes(done[2]!)) return ["off", "default"];
+				return [];
+			}),
 		handler: async (args, ctx) => {
 			begin(ctx);
 			try {

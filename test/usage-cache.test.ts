@@ -25,7 +25,8 @@ const ok = (windows: { label: string; usedPercent: number; resetAt?: number }[],
 
 test("threshold: any applicable window at or over it blocks a new project; default 85%", () => {
 	assert.deepEqual(usageBlock(ok([{ label: "5h session", usedPercent: 40 }, { label: "7d weekly", usedPercent: 85 }]), "claude-opus-4-8", undefined, NOW), {
-		label: "7d weekly 85%",
+		label: "weekly 7d 85%",
+		kind: "weekly",
 		percent: 85,
 		threshold: 85,
 	});
@@ -36,7 +37,7 @@ test("threshold: any applicable window at or over it blocks a new project; defau
 
 test("threshold: model-specific weekly windows count for their models only; windows already reset do not count", () => {
 	const entry = ok([{ label: "7d Opus", usedPercent: 99 }, { label: "5h session", usedPercent: 90, resetAt: NOW - 1 }]);
-	assert.equal(usageBlock(entry, "claude-opus-4-8", undefined, NOW)?.label, "7d Opus 99%");
+	assert.equal(usageBlock(entry, "claude-opus-4-8", undefined, NOW)?.label, "weekly 7d Opus 99%");
 	assert.equal(usageBlock(entry, "claude-sonnet-5", undefined, NOW), undefined);
 });
 

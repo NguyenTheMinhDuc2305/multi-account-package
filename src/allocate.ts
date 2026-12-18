@@ -10,7 +10,8 @@
  *                Several agents of one project on one account count as ONE project there. Only
  *                live AGENT leases count (idle main sessions do not).
  *   maxProjects  per account: a project not yet on the account needs a free slot.
- *   threshold    per OAuth account (default 85%): when cached usage of any applicable window is at
+ *   threshold    per OAuth account and window kind (session = 5h, weekly = 7d incl. model weeklies;
+ *                each inherits the account's general value, default 85%): when cached usage of any applicable window is at
  *                or over it, the account takes no NEW project (one already there may stay).
  *                Unknown/stale usage and API keys never block.
  *   cooling      cooling accounts are not chosen at acquire; if nothing else can take the project,
@@ -28,7 +29,8 @@ import { posix, win32 } from "node:path";
 import { type ChoiceReason, failoverOrder } from "./pick.ts";
 import type { PoolMember } from "./pools.ts";
 
-export const DEFAULT_USAGE_THRESHOLD = 85;
+import type { WindowKind } from "./thresholds.ts";
+export { DEFAULT_USAGE_THRESHOLD } from "./thresholds.ts";
 /** Suggested wait before asking again while projects queue for a slot. */
 export const QUEUE_RETRY_SEC = 30;
 /** Bounds of the suggested wait while every account cools down. */
@@ -72,10 +74,12 @@ export interface Occupant {
 }
 
 export interface UsageBlock {
-	/** "5h session 91%" */
+	/** "weekly 7d 72%", "session 5h 91%", "weekly 7d Opus 99%" */
 	label: string;
 	percent: number;
+	/** The threshold of that window's kind. */
 	threshold: number;
+	kind?: WindowKind;
 }
 
 export interface AllocationInput {
@@ -217,7 +221,7 @@ export function allocate(input: AllocationInput): Allocation {
 		if (limitBlocked.length > 0) reasons.push("project limit reached");
 		if (usageBlocked.length > 0) {
 			const b = usageBlocked[0]!.block;
-			reasons.push(`usage ${b.label} at or over ${b.threshold}%`);
+			reasons.push(`usage ${b.label} \u2265 ${b.threshold}%`);
 		}
 		if (firstCoolingEnd !== undefined) reasons.push(`${kind === "cooling" ? "all accounts " : ""}cooling until ${clock(firstCoolingEnd, now)}`);
 	}

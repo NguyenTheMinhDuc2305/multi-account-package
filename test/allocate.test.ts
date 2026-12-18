@@ -82,7 +82,7 @@ test("usage threshold: no NEW project on an account at or over it; a project alr
 	const all = allocate(input({ blocked: ["a1", "a2", "a3"] }));
 	assert.ok(all && !all.ok);
 	assert.equal(all.wait.kind, "limit");
-	assert.equal(waitError("anthropic", all.reason, all.wait), 'no account available yet in pool "anthropic" (usage 5h session 91% at or over 85%; queue position 1); not started, retry in 30s');
+	assert.equal(waitError("anthropic", all.reason, all.wait), 'no account available yet in pool "anthropic" (usage 5h session 91% \u2265 85%; queue position 1); not started, retry in 30s');
 });
 
 test("every account cooling at acquire: refused, retry when the first cooldown ends (bounded)", () => {

@@ -12,7 +12,8 @@
  */
 import { randomUUID } from "node:crypto";
 import { processAlive } from "./leases.ts";
-import { DEFAULT_USAGE_THRESHOLD, type UsageBlock } from "./allocate.ts";
+import type { UsageBlock } from "./allocate.ts";
+import { asNote, effectiveThreshold, shortWindowLabel, type ThresholdNote, type ThresholdValue, windowKind } from "./thresholds.ts";
 import type { UsageReport, UsageWindow } from "./usage.ts";
 
 export const USAGE_FRESH_MS = 5 * 60_000;
@@ -63,16 +64,28 @@ export function windowApplies(window: UsageWindow, modelId: string | undefined):
 }
 
 /**
- * Does cached usage keep this account from taking a NEW project? Undefined (= no) for API keys,
- * unknown/stale/failed usage, a threshold turned off, and windows whose reset has passed.
+ * Does cached usage keep this account from taking a NEW project? Each applicable window is compared
+ * with the threshold of its kind (session / weekly; unknown kinds use the general value). Undefined
+ * (= no) for API keys, unknown/stale/failed usage, thresholds turned off, and windows whose reset
+ * has passed. `thresholds` is the account note, or (older callers) a bare general value.
  */
-export function usageBlock(entry: CachedUsage | undefined, modelId: string | undefined, threshold: number | "off" | undefined, now: number): UsageBlock | undefined {
-	if (threshold === "off" || !entry || entry.status !== "ok" || now - entry.at > USAGE_STALE_MS) return undefined;
-	const limit = threshold ?? DEFAULT_USAGE_THRESHOLD;
+export function usageBlock(
+	entry: CachedUsage | undefined,
+	modelId: string | undefined,
+	thresholds: ThresholdNote | ThresholdValue | undefined,
+	now: number,
+): UsageBlock | undefined {
+	if (!entry || entry.status !== "ok" || now - entry.at > USAGE_STALE_MS) return undefined;
+	const note = asNote(thresholds);
 	const over = (entry.windows ?? [])
-		.filter((w) => windowApplies(w, modelId) && (w.resetAt === undefined || w.resetAt > now) && w.usedPercent >= limit)
-		.sort((a, b) => b.usedPercent - a.usedPercent)[0];
-	return over ? { label: `${over.label} ${Math.round(over.usedPercent)}%`, percent: over.usedPercent, threshold: limit } : undefined;
+		.filter((w) => windowApplies(w, modelId) && (w.resetAt === undefined || w.resetAt > now))
+		.map((w) => ({ w, kind: windowKind(w.label), limit: effectiveThreshold(note, windowKind(w.label)).value }))
+		.filter((x): x is typeof x & { limit: number } => x.limit !== "off" && x.w.usedPercent >= x.limit)
+		.sort((a, b) => b.w.usedPercent - a.w.usedPercent)[0];
+	if (!over) return undefined;
+	const pct = `${Math.round(over.w.usedPercent)}%`;
+	const label = over.kind === "other" ? `${over.w.label} ${pct}` : `${over.kind} ${shortWindowLabel(over.w.label)} ${pct}`;
+	return { label, percent: over.w.usedPercent, threshold: over.limit, kind: over.kind };
 }
 
 /**

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.1]
+
+- Usage thresholds per window kind: `/label-account <account> threshold session <percent|off|default>` (5-hour windows) and `threshold weekly <percent|off|default>` (7-day windows, including model weeklies such as "7d Opus" / "7d Sonnet"). Config `accounts[id].usageThresholdSession` / `usageThresholdWeekly` (percent 1–100 or `"off"`; absent = inherit). `threshold <percent|off|default>` still sets the general value (`usageThreshold`), the fallback for both kinds; absent general = 85%. Invalid values are ignored as before.
+- Window kind from the window name: hour windows (`5h session`) are session, day windows (`7d weekly`, `7d Opus`) are weekly; unrecognised kinds use the general threshold.
+- Each applicable window is compared with the threshold of its kind; semantics are otherwise unchanged (checked at acquire for a new project; API keys have no windows; stale/unknown usage never blocks).
+- Text: the refusal reason names the kind, e.g. `usage weekly 7d 72% ≥ 70%` (was `usage 7d weekly 72% at or over 70%`); the stable outer form `no account available yet in pool "<pool>" (<reason>); not started, retry in <N>s` is unchanged. `/label-account <account>` shows the effective session and weekly values with their source (set / from general / default); `/pool` and `/switch-account list` show `threshold session 90% · weekly 70%` when a kind value is set (`threshold 90%` when only the general value is).
+- Tab completion: `threshold` → `session`, `weekly`, `off`, `default`; `threshold session|weekly` → `off`, `default`.
+- Tests: parsing, classification, inheritance, per-kind block decisions (session over / weekly under and the reverse, kind off, model weeklies, unknown kinds), config read/write, display, and the real extension with a fake Pi (set/show, completion, lists, `/pool`, acquire refusal and grant).
+
 ## [0.4.0]
 
 - **Upgrade note:** restart every Pi window after updating. Older windows ignore project limits, the queue and `/pool reset` follow-ups, and rewrite `multiple-account-leases.json` without the queue and reset fields. custom-pi-subagent-package 0.4.3+ sends the project directory; older versions fall back to the Pi process's cwd.
