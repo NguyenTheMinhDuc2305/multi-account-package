@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.2]
+
+- Agent-run allocation ranks accounts by the number of **agent runs** on them first, then by all live leases (chat windows). Before, an idle chat window counted the same as a running agent, so on ties two agents could land on one account while other accounts only held a chat window (seen with three parallel Elf solvers). Main-session selection is unchanged.
+
 ## [0.4.1]
 
 - Usage thresholds per window kind: `/label-account <account> threshold session <percent|off|default>` (5-hour windows) and `threshold weekly <percent|off|default>` (7-day windows, including model weeklies such as "7d Opus" / "7d Sonnet"). Config `accounts[id].usageThresholdSession` / `usageThresholdWeekly` (percent 1–100 or `"off"`; absent = inherit). `threshold <percent|off|default>` still sets the general value (`usageThreshold`), the fallback for both kinds; absent general = 85%. Invalid values are ignored as before.

@@ -21,7 +21,8 @@
  *                A project's own existing slots are never blocked by the queue.
  *
  * Selection among eligible accounts: (with project limits in the pool) an account the project
- * already occupies, then the least occupied account (all live leases, global across pools), ties
+ * already occupies, then the account with the fewest agent runs, then the least occupied account (all live
+ * leases incl. chat windows, global across pools), ties
  * keep the previous account, then the pool's failover/priority order. Without project limits this
  * is exactly the occupancy/affinity choice of chooseAccount.
  */
@@ -138,6 +139,8 @@ export function allocate(input: AllocationInput): Allocation {
 	const projectsOn = (account: string) =>
 		new Set(input.occupants.filter((o) => o.kind === "agent" && o.account === account && o.project).map((o) => o.project!));
 	const users = (account: string) => input.occupants.filter((o) => o.account === account).length;
+	/** Agent runs on the account: an account another agent is busy on is avoided before one only a chat window holds. */
+	const agents = (account: string) => input.occupants.filter((o) => o.account === account && o.kind === "agent").length;
 	const has = (account: string) => project !== undefined && projectsOn(account).has(project);
 	const limited = accounts.some((a) => input.maxProjects(a) !== undefined);
 
@@ -173,7 +176,7 @@ export function allocate(input: AllocationInput): Allocation {
 	const start = hasPrevious ? input.previous! : accounts[0]!;
 	const order = failoverOrder(candidates, start, { usable: () => true, coolingUntil: () => undefined, users });
 	const pick = (among: readonly string[]): { ok: true; account: string; reason: ChoiceReason } => {
-		const account = order.filter((a) => among.includes(a)).sort((a, b) => users(a) - users(b))[0]!;
+		const account = order.filter((a) => among.includes(a)).sort((a, b) => agents(a) - agents(b) || users(a) - users(b))[0]!;
 		return { ok: true, account, reason: account === input.previous ? "previous" : hasPrevious ? "next" : "priority" };
 	};
 

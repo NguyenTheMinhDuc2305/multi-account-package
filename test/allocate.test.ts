@@ -36,13 +36,25 @@ test("project keys: absolute, no trailing separator, case-insensitive on Windows
 	assert.equal(normalizeProject("sub", "linux", "/work"), "/work/sub");
 });
 
-test("no limits configured and something ready: exactly the occupancy/affinity choice of before", () => {
+test("agent runs avoid accounts other agents are on before accounts only a chat window holds (SatanElf: 2 solvers on one account)", () => {
+	const POOL5 = ["acc2", "acc4", "acc5", "acc6"].map((account, i) => ({ account, priority: i + 1 }));
+	// acc6 busy with an agent; acc4 and acc5 each hold an idle chat window; acc2 already took one solver
+	const occupants = [agent("acc6", "satan"), main("acc4"), main("acc5"), agent("acc2", "satan")];
+	const got = allocate(input({ members: POOL5, project: "satan", occupants }));
+	assert.ok(got?.ok && (got.account === "acc4" || got.account === "acc5"), JSON.stringify(got));
+	// all accounts have an agent: then the least occupied overall
+	const busy = [agent("acc2", "x"), agent("acc4", "x"), main("acc4"), agent("acc5", "x"), agent("acc6", "x"), main("acc6")];
+	assert.deepEqual(allocate(input({ members: POOL5, project: "satan", occupants: busy })), { ok: true, account: "acc2", reason: "priority" });
+});
+
+test("no limits configured and something ready: the occupancy/affinity choice of before, except agent runs weigh first", () => {
 	const occupancy = [[], [main("a1")], [main("a1"), agent("a2", "p9")], [agent("a1", "p1"), agent("a2", "p1"), agent("a3", "p2")]];
 	for (const occupants of occupancy) {
 		for (const previous of [undefined, "a1", "a2", "a3"]) {
 			for (const cooling of [{}, { a1: NOW + 1000 }, { a2: NOW + 1000, a3: NOW + 5 }] as Record<string, number>[]) {
 				const got = allocate(input({ occupants, ...(previous ? { previous } : {}), cooling }));
-				const users = (a: string) => occupants.filter((o) => o.account === a).length;
+				// agents weigh first: an agent counts as more than any number of chat windows
+				const users = (a: string) => occupants.filter((o) => o.account === a).reduce((n, o) => n + (o.kind === "agent" ? 1000 : 1), 0);
 				const before = chooseAccount(POOL, previous, { usable: () => true, users, coolingUntil: (a) => (cooling as Record<string, number>)[a] });
 				assert.deepEqual(got, { ok: true, ...before }, JSON.stringify({ occupants, previous, cooling }));
 			}
