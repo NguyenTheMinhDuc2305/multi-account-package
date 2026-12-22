@@ -46,3 +46,48 @@ test("an API-key account uses only its own stored key, never the environment", a
 		delete process.env.ANTHROPIC_API_KEY;
 	}
 });
+
+// ---- 0.4.3: dynamic catalog (models-store) ------------------------------------------------------
+
+test("account models follow the family's LIVE catalog (dynamic models), falling back to the built-ins", () => {
+	const template = builtin("anthropic");
+	const builtins = template.getModels();
+	const newer = { ...builtins[0]!, id: "claude-opus-9-9", name: "Opus 9.9" };
+	let live: typeof builtins | undefined;
+	const account = createAccountProvider("anthropic-account-6", "Anthropic (account 6)", template, undefined, () => live);
+	assert.deepEqual(account.getModels().map((m) => m.id), builtins.map((m) => m.id), "no registry yet: built-ins");
+	live = [...builtins, newer];
+	assert.ok(account.getModels().some((m) => m.id === "claude-opus-9-9" && m.provider === "anthropic-account-6"), "read on every call");
+	assert.ok(account.getModels().every((m) => m.provider === "anthropic-account-6"));
+	live = [{ ...newer, provider: "openai-codex" } as never];
+	assert.ok(!account.getModels().some((m) => m.id === "claude-opus-9-9"), "only the family's own models");
+	live = [];
+	assert.equal(account.getModels().length, builtins.length, "empty catalog: built-ins");
+	// the proxy keeps everything else of the provider (auth, streams, metadata)
+	assert.equal(account.id, "anthropic-account-6"); assert.equal(account.baseUrl, template.baseUrl);
+	assert.equal(typeof account.streamSimple, "function"); assert.equal(account.auth.oauth?.name, "Anthropic (account 6)");
+	assert.ok(builtins.every((m) => m.provider === "anthropic"), "template untouched");
+});
+
+test("real ModelRuntime: account/<dynamic model> resolves once the family catalog has it (the claude-opus-5-6 bug)", async () => {
+	const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
+	const { mkdtempSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const dir = mkdtempSync(join(tmpdir(), "mapkg-cat-"));
+	try {
+		const rt = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: join(dir, "models.json") });
+		const template = builtin("anthropic");
+		const familyIds = () => rt.getProvider("anthropic")?.getModels();
+		rt.registerNativeProvider(createAccountProvider("anthropic-account-6", "Anthropic (account 6)", template, undefined, familyIds));
+		const base = template.getModels()[0]!;
+		assert.equal(rt.getModel("anthropic-account-6", "claude-opus-9-9"), undefined);
+		// Pi's catalog gains a model (as a models-store refresh does): the account provider sees it on lookup
+		rt.registerProvider("anthropic", { models: [...template.getModels(), { ...base, id: "claude-opus-9-9", name: "Opus 9.9" }].map((m) => ({ ...m })) as never });
+		const m = rt.getModel("anthropic-account-6", "claude-opus-9-9");
+		assert.ok(m, "account model found"); assert.equal(m!.provider, "anthropic-account-6");
+		assert.ok(rt.getModel("anthropic-account-6", base.id), "built-in models still there");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

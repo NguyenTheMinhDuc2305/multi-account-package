@@ -45,16 +45,28 @@ function cloneApiKey(source: ApiKeyAuth, name: string): ApiKeyAuth {
 	};
 }
 
-/** The family's chat models, renamed to belong to `id`. */
-export function accountModels(id: string, template: Provider): Model<Api>[] {
-	return template.getModels().map((model) => ({ ...model, provider: id }));
+/**
+ * The family's chat models, renamed to belong to `id`. `catalog` returns the family's CURRENT models from Pi's
+ * runtime (built-ins plus the dynamic catalog in models-store, e.g. a model released after this Pi build); without
+ * it, or when it has none, the static built-in list of `template` is used.
+ */
+export function accountModels(id: string, template: Provider, catalog?: () => readonly Model<Api>[] | undefined): Model<Api>[] {
+	let live: readonly Model<Api>[] | undefined;
+	try {
+		live = catalog?.();
+	} catch {
+		live = undefined; // a registry from a reloaded runtime: fall back to the built-ins
+	}
+	const source = live && live.length > 0 ? live : template.getModels();
+	return source.filter((model) => model.provider === template.id || model.provider === undefined).map((model) => ({ ...model, provider: id }));
 }
 
 /**
  * `streams` replaces the request step (the package routes requests through the model's pool);
  * without it, requests go straight to the family's implementation.
  */
-export function createAccountProvider(id: string, name: string, template: Provider, streams?: ProviderStreams): Provider {
+export function createAccountProvider(id: string, name: string, template: Provider, streams?: ProviderStreams,
+	catalog?: () => readonly Model<Api>[] | undefined): Provider {
 	const auth: ProviderAuth = {
 		...(template.auth.oauth ? { oauth: cloneOAuth(template.auth.oauth, name) } : {}),
 		...(template.auth.apiKey ? { apiKey: cloneApiKey(template.auth.apiKey, name) } : {}),
@@ -63,7 +75,7 @@ export function createAccountProvider(id: string, name: string, template: Provid
 		stream: (model, context, options) => template.stream(model as never, context, options as never),
 		streamSimple: (model, context, options) => template.streamSimple(model as never, context, options),
 	};
-	return createProvider({
+	const provider = createProvider({
 		id,
 		name,
 		baseUrl: template.baseUrl,
@@ -71,5 +83,15 @@ export function createAccountProvider(id: string, name: string, template: Provid
 		auth,
 		models: accountModels(id, template),
 		api,
+	});
+	if (!catalog) return provider;
+	// Live model list (Pi reads getModels() on every lookup); everything else stays the created provider's.
+	// A Proxy, not a spread: spreading would lose prototype methods of class-based implementations.
+	return new Proxy(provider, {
+		get(target, key, receiver) {
+			if (key === "getModels" || (key === "getAllModels" && typeof target.getAllModels === "function"))
+				return () => accountModels(id, template, catalog);
+			return Reflect.get(target, key, receiver);
+		},
 	});
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.3]
+
+- Fixed: account providers published only the family's **built-in** models (the package's own static copy of the built-in providers), so a model that exists only in Pi's dynamic catalog (models-store, e.g. `claude-opus-5-6`) was missing under `anthropic-account-N`, while `anthropic/claude-opus-5-6` existed. Agents acquired `anthropic-account-6/claude-opus-5-6` and failed with "Exact model not found". Account providers now list the family's **current** models from Pi's model registry on every lookup (built-ins as fallback before a session exists), and are re-registered once at the first session start so `/model` and `--list-models` show them too. Streaming, login and routing are unchanged.
+- Tests: live catalog (incl. fallback and family filtering), and a real ModelRuntime resolving `account/<new model>` after the family catalog gains it.
+
 ## [0.4.2]
 
 - Agent-run allocation ranks accounts by the number of **agent runs** on them first, then by all live leases (chat windows). Before, an idle chat window counted the same as a running agent, so on ties two agents could land on one account while other accounts only held a chat window (seen with three parallel Elf solvers). Main-session selection is unchanged.

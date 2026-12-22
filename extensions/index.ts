@@ -349,10 +349,17 @@ export default function multipleAccount(pi: ExtensionAPI) {
 			if (registered.get(id) === name) continue;
 			const family = parseAccount(id, families)!.family;
 			pi.registerProvider(
-				createAccountProvider(id, name, builtins.get(family)!, {
-					stream: routed("stream") as never,
-					streamSimple: routed("streamSimple"),
-				}),
+				createAccountProvider(
+					id,
+					name,
+					builtins.get(family)!,
+					{
+						stream: routed("stream") as never,
+						streamSimple: routed("streamSimple"),
+					},
+					// The family's current catalog in Pi (dynamic models included), once a session gave us the registry.
+					() => registry?.getProvider(family)?.getModels(),
+				),
 			);
 		}
 		for (const id of registered.keys()) if (!wanted.has(id)) pi.unregisterProvider(id);
@@ -436,7 +443,16 @@ export default function multipleAccount(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
+		const first = !registry;
 		registry = ctx.modelRegistry;
+		// Account providers registered before the registry was known listed only built-in models: re-register them
+		// once so Pi's model list (/model, --list-models) is rebuilt with the family's dynamic catalog.
+		if (first && registered.size > 0) {
+			safely("refreshing the account model lists", () => {
+				registered = new Map();
+				apply();
+			});
+		}
 		notify = (message, level = "info") => {
 			try {
 				if (ctx.hasUI) ctx.ui.notify(message, level);
